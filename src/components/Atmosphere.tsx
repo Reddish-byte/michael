@@ -7,8 +7,8 @@ export function Atmosphere({ particles = true }: { particles?: boolean }) {
   useEffect(() => {
     const c = cv.current, p = pool.current; if (!c || !p) return;
     const reduce = prefersReducedMotion(); const q = initialQuality();
-    const count = !particles || reduce ? 0 : q === 'high' ? 90 : q === 'medium' ? 48 : 22;
-    const ctx = c.getContext('2d')!; let w = 0, h = 0, raf = 0; const dpr = Math.min(devicePixelRatio || 1, 2);
+    const count = !particles || reduce ? 0 : q === 'high' ? 40 : q === 'medium' ? 24 : 0;
+    const ctx = c.getContext('2d')!; let w = 0, h = 0, raf = 0; const dpr = 1;
     const mouse = { x: 0.5, y: 0.35, tx: 0.5, ty: 0.35 };
     const dust = Array.from({ length: count }, () => ({ x: Math.random(), y: Math.random(), z: Math.random(), s: 0.4 + Math.random() * 1.4, v: 0.00005 + Math.random() * 0.00018, ph: Math.random() * 6.28 }));
     const resize = () => { w = innerWidth; h = innerHeight; c.width = w * dpr; c.height = h * dpr; c.style.width = w + 'px'; c.style.height = h + 'px'; ctx.setTransform(dpr, 0, 0, dpr, 0, 0); };

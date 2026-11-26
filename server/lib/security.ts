@@ -61,15 +61,27 @@ export const requireAuth = (req: Request, res: Response, next: NextFunction) =>
 export const requireAdmin = (req: Request, res: Response, next: NextFunction) =>
   !req.user ? res.status(401).json({ error: 'Sign in required' }) : req.user.role !== 'admin' ? res.status(403).json({ error: 'Forbidden' }) : next();
 
-/** Same-origin check for state-changing requests (CSRF defence on top of SameSite=Lax). */
+/**
+ * CSRF defence for state-changing requests (on top of SameSite=Lax). A request is allowed when its Origin is:
+ *  - the configured APP_URL, or
+ *  - the same host the request was addressed to (true same-origin — an attacker's page can never match this), or
+ *  - a loopback address, in development only (so localhost / 127.0.0.1 / any dev port all work).
+ */
+export function isAllowedOrigin(origin: string, reqHost: string | undefined, appUrl = config.appUrl, dev = !config.isProd): boolean {
+  let u: URL;
+  try { u = new URL(origin); } catch { return false; }
+  if (origin.replace(/\/$/, '') === appUrl) return true;
+  if (reqHost && u.host.toLowerCase() === reqHost.toLowerCase()) return true;
+  if (dev && ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname)) return true;
+  return false;
+}
+
 export function csrfGuard(req: Request, res: Response, next: NextFunction) {
   if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
   if (req.path === '/api/payments/webhook') return next(); // authenticated by signature, no cookies
   const origin = req.headers.origin;
-  if (origin) {
-    const allowed = new Set([config.appUrl, `http://localhost:${config.port}`, `http://127.0.0.1:${config.port}`]);
-    if (!allowed.has(origin.replace(/\/$/, ''))) return res.status(403).json({ error: 'Cross-origin request blocked' });
-  }
+  if (origin && origin !== 'null' && !isAllowedOrigin(origin, (req.headers['x-forwarded-host'] as string) || req.headers.host)) return res.status(403).json({ error: 'Cross-origin request blocked' });
+  if (origin === 'null') return res.status(403).json({ error: 'Cross-origin request blocked' });
   next();
 }
 

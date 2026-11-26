@@ -27,7 +27,7 @@ export function TraceHeading({ id, text, as: Tag = 'h2', variant = 'single', del
     const setP = (i: number, v: number) => lineEls[i]?.style.setProperty('--p', `${v.toFixed(1)}%`);
     if (reduce) { lineEls.forEach((_, i) => setP(i, 125)); return; }
     lineEls.forEach((_, i) => setP(i, 0));
-    let runner: TraceRunner | null = null; let started = false; let io: IntersectionObserver | null = null; let ro: ResizeObserver | null = null;
+    let runner: TraceRunner | null = null; let started = false; let io: IntersectionObserver | null = null;
     // Sample each line separately so we know which samples belong to which line and where each line starts/ends in x.
     const per = set.ls.map((d: string, i: number) => samplePath(d, 2.2, `${id}:${mobile ? 'm' : 'd'}:${i}`));
     const lines = per.flat(); const ptLine: number[] = []; const ptX: number[] = []; const lineEnd: number[] = []; const minX: number[] = [], maxX: number[] = [];
@@ -51,15 +51,13 @@ export function TraceHeading({ id, text, as: Tag = 'h2', variant = 'single', del
         });
         reveal.forEach((x, l) => setP(l, x <= 0 ? 0 : ((x - minX[l]) / (maxX[l] - minX[l] || 1)) * 100 + 16));
       },
-      onDone: () => lineEls.forEach((_, i) => setP(i, 130)),
+      onDone: () => { lineEls.forEach((_, i) => setP(i, 130)); cv.width = 0; cv.height = 0; },
     });
-    size();
     const go = () => { if (started || !armed) return; started = true; size(); runner!.start(delay); };
     io = new IntersectionObserver((e) => { if (e[0].isIntersecting) go(); }, { threshold: 0.35 });
     io.observe(el);
-    ro = new ResizeObserver(() => { if (!started) size(); }); ro.observe(s);
     if (armed) { const r = el.getBoundingClientRect(); if (r.top < innerHeight * 0.8 && r.bottom > 0) go(); }
-    return () => { io?.disconnect(); ro?.disconnect(); runner?.stop(); };
+    return () => { io?.disconnect(); runner?.stop(); };
   }, [set, id, mobile, variant, delay, armed, reduce, loop]);
 
   return (

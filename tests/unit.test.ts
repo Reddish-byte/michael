@@ -9,6 +9,7 @@ import { analyseScopeChange } from '../server/lib/scope';
 import { validateUpload } from '../server/lib/files';
 import { verifyPaystackSignature } from '../server/lib/payments';
 import crypto from 'node:crypto';
+import { isAllowedOrigin } from '../server/lib/security';
 
 const cat = (code: string, price: number, effort = 1, kind: any = 'feature') => ({ code, kind, label: code, unit_price_kobo: price * 100, unit: 'each', effort_days: effort, active: true });
 const catalogue = [cat('base.ecommerce', 900000, 20, 'base'), cat('feat.user_accounts', 250000, 5), cat('feat.online_payments', 200000, 4), cat('page.extra', 25000, 0.5, 'page')];
@@ -144,5 +145,17 @@ describe('uploads & webhooks', () => {
     expect(verifyPaystackSignature(body, sig.replace(/.$/, '0'), secret)).toBe(false);
     expect(verifyPaystackSignature(body, undefined, secret)).toBe(false);
     expect(verifyPaystackSignature(Buffer.from('{"event":"x"}'), sig, secret)).toBe(false);
+  });
+});
+
+describe('origin guard', () => {
+  it('allows same-host, app URL and dev loopback; blocks foreign origins', () => {
+    expect(isAllowedOrigin('http://localhost:5173', 'localhost:5173', 'http://localhost:5173', false)).toBe(true);
+    expect(isAllowedOrigin('http://127.0.0.1:5173', '127.0.0.1:5173', 'http://localhost:5173', false)).toBe(true); // same host
+    expect(isAllowedOrigin('http://localhost:5199', 'localhost:5173', 'http://localhost:5173', true)).toBe(true); // dev loopback, other port
+    expect(isAllowedOrigin('http://localhost:5199', 'localhost:5173', 'http://localhost:5173', false)).toBe(false); // prod: no loopback pass
+    expect(isAllowedOrigin('https://evil.example', 'studio.example.com', 'https://studio.example.com', false)).toBe(false);
+    expect(isAllowedOrigin('https://studio.example.com', 'studio.example.com', 'https://other.com', false)).toBe(true);
+    expect(isAllowedOrigin('not a url', 'x', 'https://x', true)).toBe(false);
   });
 });

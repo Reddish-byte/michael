@@ -11,7 +11,7 @@ export function SiteNav({ live, onNav }: { live: boolean; onNav: (id: string) =>
   const go = (id: string) => { setOpen(false); onNav(id); };
   return (
     <>
-      <nav className={`nav glass glass--refract ${live ? 'is-live' : ''}`} aria-label="Primary" aria-hidden={!live} inert={!live}>
+      <nav className={`nav glass ${live ? 'is-live' : ''}`} aria-label="Primary" aria-hidden={!live} inert={!live}>
         <a className="nav__brand" href="#top" onClick={(e) => { e.preventDefault(); go('top'); }}><i /> Creston</a>
         <ul className="nav__links">{LINKS.map(([id, l]) => <li key={id}><a href={`#${id}`} onClick={(e) => { e.preventDefault(); go(id); }}>{l}</a></li>)}</ul>
         <div className="nav__right">

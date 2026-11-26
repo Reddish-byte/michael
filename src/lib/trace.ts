@@ -135,11 +135,10 @@ export class TraceRunner {
         if (a < 0.02) { prev = p; continue; }
         c.globalAlpha = a * 0.95; c.strokeStyle = `rgb(255,${Math.round(236 + 12 * a)},${Math.round(200 + 40 * a)})`;
         c.lineWidth = w * (0.25 + 0.85 * a);
-        if (P.glow) { c.shadowColor = 'rgba(255,225,170,0.85)'; c.shadowBlur = 10 * a; }
         c.beginPath(); c.moveTo(X(prev), Y(prev)); c.lineTo(X(p), Y(p)); c.stroke();
         prev = p;
       }
-      c.shadowBlur = 0; c.globalAlpha = 1;
+      c.globalAlpha = 1;
       // the point: a small concentrated source of light
       if (lin < 1 && iHead >= 0) {
         const p = pts[Math.max(0, Math.min(N - 1, iHead))]; const x = X(p), y = Y(p);

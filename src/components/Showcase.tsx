@@ -97,7 +97,7 @@ function Scene({ active, setActive, onOpen, reduce }: { active: number; setActiv
 }
 
 export default function Showcase({ onOpen }: { onOpen: (i: number) => void }) {
-  const [active, setActive] = useState(0); const [inView, setInView] = useState(false); const [dpr, setDpr] = useState(initialQuality() === 'high' ? 2 : 1.5);
+  const [active, setActive] = useState(0); const [inView, setInView] = useState(false); const [dpr, setDpr] = useState(initialQuality() === 'high' ? 1.5 : 1);
   const wrap = useRef<HTMLDivElement>(null); const drag = useRef<{ x: number; id: number } | null>(null); const reduce = prefersReducedMotion();
   const [fontsReady, setFontsReady] = useState(false);
   const clamp = (i: number) => Math.max(0, Math.min(PROJECTS.length - 1, i));

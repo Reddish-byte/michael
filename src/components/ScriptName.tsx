@@ -26,19 +26,18 @@ export function ScriptName({ text = 'Michael', armed = true, delay = 0, classNam
     const runner = new TraceRunner(cv, lines, {
       variant: 'single', duration: 3.6, trailUnits: 0.05, afterglow: false,
       onHeads: ([idx]) => { if (idx >= lines.flat().length - 1) s.querySelector('g[mask]')?.removeAttribute('mask'); counts.forEach((c, j) => setFrac(j, Math.max(0, Math.min(1, (idx - starts[j]) / Math.max(1, c - 1))))); },
-      onDone: () => { masks.forEach((_, i) => setFrac(i, 1)); s.querySelector('g[mask]')?.removeAttribute('mask'); },
+      onDone: () => { masks.forEach((_, i) => setFrac(i, 1)); s.querySelector('g[mask]')?.removeAttribute('mask'); cv.width = 0; cv.height = 0; },
     });
     const size = () => {
       const r = s.getBoundingClientRect(); const padX = r.width * 0.03, padY = r.height * 0.08;
       cv.style.width = r.width + padX * 2 + 'px'; cv.style.height = r.height + padY * 2 + 'px'; cv.style.left = -padX + 'px'; cv.style.top = -padY + 'px';
       runner.layout(r.width / w, padX, padY, r.width + padX * 2, r.height + padY * 2, Math.min(devicePixelRatio || 1, 2));
     };
-    size(); let started = false;
+    let started = false;
     const go = () => { if (started || !armed) return; started = true; size(); runner.start(delay); };
     const io = new IntersectionObserver((e) => { if (e[0].isIntersecting) go(); }, { threshold: 0.3 }); io.observe(el);
-    const ro = new ResizeObserver(() => { if (!started) size(); }); ro.observe(s);
     if (armed) go();
-    return () => { io.disconnect(); ro.disconnect(); runner.stop(); };
+    return () => { io.disconnect(); runner.stop(); };
   }, [armed, delay, reduce, contours, ox, oy, w]);
 
   return (
