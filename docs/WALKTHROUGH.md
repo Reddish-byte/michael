@@ -3,9 +3,7 @@
 ## 0. Start it
 ```
 npm install
-cp .env.example .env
-#   ADMIN_EMAILS=you@example.com   ← the email you will use as admin
-#   PAYMENT_MODE=mock              ← fake checkout, local only
+npm run setup -- you@example.com   # creates .env; this email signs in as ADMIN
 npm run dev
 ```
 Open **http://localhost:5173** (use `localhost`, not `127.0.0.1` — the origin guard blocks the latter on writes).

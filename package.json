@@ -11,7 +11,8 @@
     "start": "tsx --env-file-if-exists=.env server/index.ts",
     "typecheck": "tsc -b --noEmit",
     "test": "vitest run",
-    "glyphs": "node scripts/build-glyphs.mjs"
+    "glyphs": "node scripts/build-glyphs.mjs",
+    "setup": "node scripts/setup.mjs"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.0",

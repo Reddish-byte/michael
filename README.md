@@ -5,7 +5,7 @@ an admin command centre, immutable quotations + agreements, Paystack payments an
 
 ```
 npm install
-cp .env.example .env      # set ADMIN_EMAILS=you@example.com and PAYMENT_MODE=mock for local sandbox
+npm run setup -- you@example.com   # creates .env (works on Windows/Mac/Linux); this email becomes the admin
 npm run dev               # API :8787 + web :5173  → open http://localhost:5173  (use "localhost", not 127.0.0.1)
 npm test                  # 45 tests (unit + full lifecycle integration)
 npm run build && npm start   # production bundle served by the API
