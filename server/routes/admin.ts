@@ -7,18 +7,33 @@ import { requireAdmin } from '../lib/security';
 import { canTransition, Status, STATUS_LABEL } from '../../shared/workflow';
 import { DIMENSIONS } from '../../shared/analysis';
 import { latestAssessment, loadAnswers, runAssessment } from '../lib/assess';
-import { approveQuote, createDraftFromAssessment, issueQuote, loadCatalogue, loadRules, updateDraft } from '../lib/quote';
+import { approveQuote, assertOriginalNotLocked, createDraftFromAssessment, issueQuote, loadCatalogue, loadRules, updateDraft } from '../lib/quote';
+import { rejectedDeliveries } from '../lib/webhooks';
 import { sendMail } from '../lib/mail';
-import { buildQuoteDraft } from '../../shared/pricing';
+import { buildQuoteDraft, splitPayment, STANDARD_DEPOSIT_PCT } from '../../shared/pricing';
 import { config } from '../config';
 
 /** Statuses an admin may move an enquiry to directly. Payment/acceptance states are system-driven only. */
 const ADMIN_TARGETS: Status[] = ['under_review', 'quotation_in_preparation', 'cancelled', 'in_progress', 'awaiting_client_feedback', 'completed'];
 
+/**
+ * Commencement requires BOTH, for the SAME single accepted original quotation:
+ *  1. a recorded agreement acceptance, and
+ *  2. a provider-verified paid deposit that equals that quotation's deposit_kobo, in NGN,
+ *     where the deposit is exactly 70% (or carries an authorised, immutable override record).
+ * A deposit on any other quotation can never satisfy this, and two accepted originals block commencement entirely.
+ */
 export async function canCommence(q: { one: Db['one'] }, enquiryId: string) {
-  const acc = await q.one(`select 1 from acceptances a join quotations qt on qt.id = a.quotation_id where qt.enquiry_id = $1 and qt.kind = 'original'`, [enquiryId]);
-  const paid = await q.one(`select 1 from payments p join quotations qt on qt.id = p.quotation_id where p.enquiry_id = $1 and p.kind = 'deposit' and p.status = 'paid' and qt.kind = 'original'`, [enquiryId]);
-  return !!acc && !!paid;
+  const ok = await q.one(`
+    select 1 from quotations qt
+      join acceptances a on a.quotation_id = qt.id
+      join payments p on p.quotation_id = qt.id and p.kind = 'deposit' and p.status = 'paid'
+     where qt.enquiry_id = $1 and qt.kind = 'original' and qt.status = 'accepted'
+       and p.amount_kobo = qt.deposit_kobo and p.currency = 'NGN' and p.paid_at is not null
+       and qt.deposit_kobo = floor(qt.total_kobo * qt.deposit_pct / 100.0)
+       and (qt.deposit_pct = ${STANDARD_DEPOSIT_PCT} or exists (select 1 from deposit_overrides o where o.quotation_id = qt.id and o.deposit_pct = qt.deposit_pct))
+       and (select count(*) from quotations x where x.enquiry_id = qt.enquiry_id and x.kind = 'original' and x.status = 'accepted') = 1`, [enquiryId]);
+  return !!ok;
 }
 
 export function adminRoutes(db: Db) {
@@ -187,7 +202,7 @@ export function adminRoutes(db: Db) {
       title: z.string().max(200).optional(), description: z.string().max(4000).optional(), notes: z.string().max(4000).nullable().optional(),
       scope: z.array(z.string().max(600)).max(80).optional(), deliverables: z.array(z.string().max(400)).max(60).optional(),
       milestones: z.array(z.object({ title: z.string().max(200), description: z.string().max(600).optional(), offset_weeks: z.number().int().min(1).max(104).optional() })).max(20).optional(),
-      timeline_weeks: z.number().int().min(1).max(104).optional(), discount_kobo: z.number().int().min(0).optional(), deposit_pct: z.number().int().min(1).max(100).optional(),
+      timeline_weeks: z.number().int().min(1).max(104).optional(), discount_kobo: z.number().int().min(0).optional(), deposit_pct: z.literal(STANDARD_DEPOSIT_PCT, { error: 'The standard deposit is locked at 70%' }).optional(),
       lines: z.array(z.object({ code: z.string().nullable().optional(), kind: z.string().max(30).optional(), label: z.string().min(1).max(300), qty: z.number().positive().max(10000), unit_price_kobo: z.number().int().min(0), effort_days: z.number().min(0).max(1000).optional(), origin: z.string().max(20).optional() })).max(100).optional(),
     }), req.body);
     res.json(await updateDraft(db, uuidParam(req.params.id), { ...b, notes: b.notes ?? undefined }, req.user!));
@@ -205,16 +220,54 @@ export function adminRoutes(db: Db) {
     const src = await db.one<any>('select * from quotations where id = $1', [uuidParam(req.params.id)]);
     if (!src) throw new HttpError(404, 'Not found');
     if (src.status === 'draft') throw new HttpError(409, 'Already a draft');
+    if (src.kind === 'original') await assertOriginalNotLocked(db, src.enquiry_id);
     const nv = await db.tx(async (q) => {
       const v = await q.one<{ v: number }>('select coalesce(max(version),0)+1 as v from quotations where enquiry_id = $1', [src.enquiry_id]);
       const n = await q.one<{ id: string }>(
         `insert into quotations (enquiry_id, assessment_id, version, kind, parent_quotation_id, title, description, subtotal_kobo, discount_kobo, total_kobo, deposit_pct, deposit_kobo, balance_kobo, scope, deliverables, milestones, timeline_weeks, effort_days, notes, created_by)
-         select enquiry_id, assessment_id, $2, kind, id, title, description, subtotal_kobo, discount_kobo, total_kobo, deposit_pct, deposit_kobo, balance_kobo, scope, deliverables, milestones, timeline_weeks, effort_days, notes, $3 from quotations where id = $1 returning id`, [src.id, v!.v, req.user!.id]);
+         select enquiry_id, assessment_id, $2, kind, id, title, description, subtotal_kobo, discount_kobo, total_kobo,
+           case when kind = 'original' then 70 else deposit_pct end,
+           case when kind = 'original' then floor(total_kobo * 70 / 100.0)::bigint else deposit_kobo end,
+           case when kind = 'original' then total_kobo - floor(total_kobo * 70 / 100.0)::bigint else balance_kobo end, scope, deliverables, milestones, timeline_weeks, effort_days, notes, $3 from quotations where id = $1 returning id`, [src.id, v!.v, req.user!.id]);
       await q.query(`insert into quotation_line_items (quotation_id, code, kind, label, qty, unit_price_kobo, total_kobo, effort_days, origin, sort) select $2, code, kind, label, qty, unit_price_kobo, total_kobo, effort_days, origin, sort from quotation_line_items where quotation_id = $1`, [src.id, n!.id]);
       await audit(q, req.user, 'quotation.new_version', 'quotation', n!.id, { from: src.id });
       return n!.id;
     });
     res.status(201).json({ id: nv });
+  });
+
+  /**
+   * EXCEPTIONAL, audited deposit override. Disabled unless the operator sets ALLOW_DEPOSIT_OVERRIDE=true, and it still needs a
+   * typed authorisation phrase and a written reason. It writes an immutable record; the database refuses any non-70% original
+   * quotation (and any payment against it) without that record.
+   */
+  r.post('/quotations/:id/deposit-override', async (req, res) => {
+    if (!config.allowDepositOverride) throw new HttpError(403, 'Deposit overrides are disabled on this server (ALLOW_DEPOSIT_OVERRIDE is not set).');
+    const b = parse(z.object({ deposit_pct: z.number().int().min(1).max(100).refine((n) => n !== STANDARD_DEPOSIT_PCT, 'Use the standard 70% — no override needed'), reason: z.string().trim().min(20).max(1000), confirmation: z.literal('AUTHORISE NON-STANDARD DEPOSIT') }), req.body);
+    const id = uuidParam(req.params.id);
+    await db.tx(async (q) => {
+      const cur = await q.one<any>('select * from quotations where id = $1 for update', [id]);
+      if (!cur) throw new HttpError(404, 'Not found');
+      if (cur.status !== 'draft' || cur.kind !== 'original') throw new HttpError(409, 'An override can only be applied to a draft original quotation.');
+      if (await q.one('select 1 from deposit_overrides where quotation_id = $1', [id])) throw new HttpError(409, 'This quotation already has a deposit override.');
+      await q.query('insert into deposit_overrides (quotation_id, deposit_pct, reason, approved_by) values ($1,$2,$3,$4)', [id, b.deposit_pct, b.reason, req.user!.id]);
+      const sp = splitPayment(Number(cur.total_kobo), b.deposit_pct);
+      await q.query('update quotations set deposit_pct = $2, deposit_kobo = $3, balance_kobo = $4 where id = $1', [id, b.deposit_pct, sp.deposit_kobo, sp.balance_kobo]);
+      await audit(q, req.user, 'quotation.deposit_override', 'quotation', id, { deposit_pct: b.deposit_pct, reason: b.reason });
+    });
+    res.json({ ok: true });
+  });
+
+  /** Payment configuration + recent webhook activity (no secrets). Use to confirm Paystack-Signature is really being delivered. */
+  r.get('/payments/diagnostics', async (_req, res) => {
+    const k = config.paystackSecret;
+    res.json({
+      mode: config.paymentMode, key_type: !k ? 'none' : k.startsWith('sk_test_') ? 'test' : k.startsWith('sk_live_') ? 'LIVE' : 'invalid',
+      webhook_secret_configured: !!config.paystackWebhookSecret, legacy_signature_accepted: config.acceptLegacySignature, tolerance_seconds: config.webhookToleranceSeconds,
+      deposit_override_enabled: config.allowDepositOverride,
+      recent_events: await db.query('select id, event, reference, signature_scheme, outcome, attempts, received_at, processed_at, last_error from webhook_events order by received_at desc limit 25'),
+      recent_rejected_deliveries: rejectedDeliveries,
+    });
   });
 
   // ── Catalogue, pricing rules, agreements
@@ -227,7 +280,7 @@ export function adminRoutes(db: Db) {
     await audit(db, req.user, 'catalogue.upsert', 'catalogue', code, { price: b.unit_price_kobo }); res.json({ ok: true });
   });
   r.put('/pricing-rules', async (req, res) => {
-    const b = parse(z.object({ deposit_pct: z.number().int().min(1).max(100), included_pages: z.number().int().min(0).max(50), hours_per_day: z.number().min(1).max(24),
+    const b = parse(z.object({ deposit_pct: z.literal(STANDARD_DEPOSIT_PCT, { error: 'The standard deposit is locked at 70%' }), included_pages: z.number().int().min(0).max(50), hours_per_day: z.number().min(1).max(24),
       complexity_adjustment_pct: z.record(z.string(), z.number().min(0).max(100)), effort_multiplier: z.record(z.string(), z.number().min(0.1).max(5)) }), req.body);
     for (const [k, v] of Object.entries(b)) await db.query('insert into pricing_rules (key, value) values ($1,$2::jsonb) on conflict (key) do update set value=$2::jsonb, updated_at=now()', [k, JSON.stringify(v)]);
     await audit(db, req.user, 'pricing_rules.update', 'catalogue', 'rules', b as any); res.json({ ok: true });

@@ -8,6 +8,7 @@ process.env.NODE_ENV = 'test';
 process.env.ADMIN_EMAILS = 'admin@test.dev';
 process.env.PAYMENT_MODE = 'mock';
 process.env.PAYSTACK_SECRET_KEY = 'sk_test_secret';
+process.env.PAYSTACK_WEBHOOK_SECRET = 'whsec' + '_test_secret_for_flow';
 process.env.UPLOAD_DIR = path.join(os.tmpdir(), 'creston-test-uploads-' + process.pid);
 process.env.ANTHROPIC_API_KEY = '';
 
@@ -224,27 +225,32 @@ describe('quotation acceptance & payment', () => {
     expect(v.json.payment.status).toBe('pending'); expect((await A('GET', `/api/enquiries/${enquiryId}`)).json.enquiry.status).toBe('awaiting_payment');
     expect((await B('GET', `/api/payments/verify?reference=${paymentRef}`)).status).toBe(404);
   });
-  const hook = async (evt: any, secret = 'sk_test_secret', sigOverride?: string) => {
-    const raw = Buffer.from(JSON.stringify(evt)); const sig = sigOverride ?? crypto.createHmac('sha512', secret).update(raw).digest('hex');
-    return fetch(base + '/api/payments/webhook', { method: 'POST', headers: { 'x-paystack-signature': sig, 'content-type': 'application/json' }, body: raw });
+  // Webhooks use Paystack's current scheme: Paystack-Signature: t=<unix>,v1=<HMAC-SHA512(`${t}.${rawBody}`) keyed with the whsec_ secret>
+  const hook = async (evt: any, secret = 'whsec' + '_test_secret_for_flow', tamper = false) => {
+    const raw = Buffer.from(JSON.stringify(evt)); const t = Math.floor(Date.now() / 1000);
+    const sig = crypto.createHmac('sha512', secret).update(Buffer.concat([Buffer.from(`${t}.`), raw])).digest('hex');
+    return fetch(base + '/api/payments/webhook', { method: 'POST', headers: { 'paystack-signature': `t=${t},v1=${tamper ? sig.replace(/.$/, '0') : sig}`, 'content-type': 'application/json' }, body: raw });
   };
-  it('webhook: rejects bad signatures and mismatched amounts', async () => {
+  const waitPaid = async (ref: string) => poll(async () => ((await db.one('select status from payments where reference = $1', [ref])).status === 'paid') || null);
+  it('webhook: rejects bad / missing / legacy-only signatures and stores nothing', async () => {
     const amount = (await db.one('select amount_kobo from payments where reference = $1', [paymentRef])).amount_kobo;
-    expect((await hook({ event: 'charge.success', data: { id: 1, reference: paymentRef, amount, currency: 'NGN' } }, 'wrong-secret')).status).toBe(401);
-    expect((await hook({ event: 'charge.success', data: { id: 1, reference: paymentRef, amount, currency: 'NGN' } }, 'sk_test_secret', 'abc')).status).toBe(401);
-    const r = await (await hook({ event: 'charge.success', data: { id: 2, reference: paymentRef, amount: amount - 1, currency: 'NGN' } })).json();
-    expect(r.result).toBe('mismatch');
-    const r2 = await (await hook({ event: 'charge.success', data: { id: 3, reference: paymentRef, amount, currency: 'USD' } })).json();
-    expect(r2.result).toBe('mismatch');
+    const evt = { event: 'charge.success', data: { id: 1, reference: paymentRef, amount, currency: 'NGN' } };
+    expect((await hook(evt, 'wrong-secret')).status).toBe(401);
+    expect((await hook(evt, undefined, true)).status).toBe(401);
+    expect((await fetch(base + '/api/payments/webhook', { method: 'POST', body: JSON.stringify(evt) })).status).toBe(401);
+    const legacy = crypto.createHmac('sha512', 'sk_test_secret').update(Buffer.from(JSON.stringify(evt))).digest('hex'); // legacy is OFF by default → no silent fallback
+    expect((await fetch(base + '/api/payments/webhook', { method: 'POST', headers: { 'x-paystack-signature': legacy }, body: JSON.stringify(evt) })).status).toBe(401);
+    expect((await db.one('select count(*)::int as c from webhook_events')).c).toBe(0);
     expect((await db.one('select status from payments where reference = $1', [paymentRef])).status).toBe('pending');
   });
-  it('webhook: valid event settles once (idempotent) and unlocks the project', async () => {
+  it('webhook: a valid event settles once (idempotent) and unlocks the project', async () => {
     const amount = (await db.one('select amount_kobo from payments where reference = $1', [paymentRef])).amount_kobo;
     const evt = { event: 'charge.success', data: { id: 99, reference: paymentRef, amount, currency: 'NGN' } };
-    expect((await (await hook(evt)).json()).result).toBe('paid');
-    expect((await (await hook(evt)).json()).result).toBe('already_paid');
-    expect((await (await hook(evt)).json()).result).toBe('already_paid');
+    expect((await hook(evt)).status).toBe(200);
+    await waitPaid(paymentRef);
+    expect(((await (await hook(evt)).json()) as any).duplicate).toBe(true);
     expect((await db.one(`select count(*)::int as c from payments where status = 'paid'`)).c).toBe(1);
+    expect((await db.one(`select count(*)::int as c from webhook_events`)).c).toBe(1);
     expect((await db.one(`select count(*)::int as c from projects`)).c).toBe(1);
     const mine = (await A('GET', `/api/enquiries/${enquiryId}`)).json; expect(mine.enquiry.status).toBe('deposit_paid'); projectId = mine.project_id; expect(projectId).toBeTruthy();
     expect((await db.one('select receipt_no from payments where reference = $1', [paymentRef])).receipt_no).toMatch(/^RCPT-/);

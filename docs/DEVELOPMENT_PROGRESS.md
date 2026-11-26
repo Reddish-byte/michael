@@ -9,7 +9,8 @@
 | Pricing engine (catalogue, complexity adj., 70/30 integer-kobo split, unpriced flags, separate effort) | ✅ unit-tested |
 | Quotation versions, **DB-enforced immutability**, agreement snapshot + hash, acceptance record | ✅ integration-tested (PGlite **and PostgreSQL 16 via `pg`**) |
 | Payments: unique refs, server-computed amounts, signed webhook (HMAC-SHA512), amount/currency check, idempotency, receipts | ✅ tested **with simulated signed webhooks** and a mock gateway |
-| Payments against the **real Paystack sandbox** | ⚠️ **NOT tested** — needs your `sk_test_…` key. The `initialize` / `verify` HTTP calls are written to Paystack's documented API but never executed here |
+| Payments: hardened Paystack integration (verify-before-settle, new `Paystack-Signature` scheme, durable webhook inbox, 70% lock, DB-bound payments) | ✅ 38 dedicated tests against a local fake Paystack server; full suite 84/84 on PGlite **and PostgreSQL 16** |
+| Payments against the **real Paystack sandbox** | ⚠️ **NOT yet performed** — follow `docs/PAYSTACK_SANDBOX.md` §3. The new webhook signature scheme especially must be confirmed with a real test event |
 | AI analysis (Anthropic): schema validation, prompt-injection defences, no price fields, ±1 clamp | ✅ validation/safety unit-tested · ⚠️ **live model call never executed** (no API key). Rules engine is the working default |
 | Google sign-in | ⚠️ implemented (ID-token verification), **not tested** (needs `GOOGLE_CLIENT_ID`) |
 | Email OTP + magic link | ✅ tested; delivery via Resend ⚠️ untested (needs key) — emails always recorded in Admin → Outbox |

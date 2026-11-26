@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { Db, Q } from './db';
-import { buildQuoteDraft, CatalogueItem, DEFAULT_RULES, PricingRules, totalsFromLines, naira } from '../../shared/pricing';
+import { buildQuoteDraft, CatalogueItem, DEFAULT_RULES, PricingRules, STANDARD_DEPOSIT_PCT, totalsFromLines, naira } from '../../shared/pricing';
 import { Answers, Category } from '../../shared/questionnaire';
 import { latestAssessment, loadAnswers } from './assess';
 import { audit } from './audit';
@@ -13,6 +13,7 @@ export async function loadRules(q: Q): Promise<PricingRules> {
   const rows = await q.query<{ key: string; value: any }>('select key, value from pricing_rules');
   const r: any = { ...DEFAULT_RULES };
   for (const x of rows) r[x.key] = x.value;
+  r.deposit_pct = STANDARD_DEPOSIT_PCT; // locked: a stored value can never change the standard deposit
   return r;
 }
 
@@ -38,11 +39,18 @@ function defaultMilestones(weeks: number) {
   ];
 }
 
+/** Once the deposit on an accepted original quotation is paid (or being paid), that quotation is final: changes go through change quotations. */
+export async function assertOriginalNotLocked(q: Q, enquiryId: string) {
+  const locked = await q.one(`select 1 from payments p join quotations qt on qt.id = p.quotation_id where qt.enquiry_id = $1 and qt.kind = 'original' and qt.status = 'accepted' and p.kind = 'deposit' and p.status in ('paid','needs_review')`, [enquiryId]);
+  if (locked) throw Object.assign(new Error('The deposit on the accepted quotation has been paid. Use a change quotation for any further work.'), { status: 409 });
+}
+
 async function nextVersion(q: Q, enquiryId: string) {
   return (await q.one<{ v: number }>('select coalesce(max(version),0)+1 as v from quotations where enquiry_id = $1', [enquiryId]))!.v;
 }
 
 export async function createDraftFromAssessment(db: Db, enquiryId: string, actor: AuthUser) {
+  await assertOriginalNotLocked(db, enquiryId);
   const enq = await db.one<any>('select * from enquiries where id = $1', [enquiryId]);
   const asmt = await latestAssessment(db, enquiryId);
   if (!enq || !asmt) throw new Error('Run an assessment first');
@@ -146,7 +154,10 @@ export async function issueQuote(db: Db, quoteId: string, actor: AuthUser, opts:
     const lines = await q.query('select code, label, qty, unit_price_kobo, total_kobo from quotation_line_items where quotation_id = $1 order by sort', [quoteId]);
     const hash = contentHash({ rendered, total: cur.total_kobo, deposit: cur.deposit_kobo, balance: cur.balance_kobo, lines, version: cur.version, template_version: tpl.version });
     await q.query('insert into agreement_versions (quotation_id, template_id, template_version, rendered, content_hash) values ($1,$2,$3,$4::jsonb,$5)', [quoteId, tpl.id, tpl.version, JSON.stringify(rendered), hash]);
-    await q.query(`update quotations set status='superseded' where enquiry_id=$1 and id<>$2 and kind=$3 and status in ('approved','issued')`, [cur.enquiry_id, quoteId, cur.kind]);
+    if (cur.kind === 'original') await assertOriginalNotLocked(q, cur.enquiry_id);
+    // An earlier ACCEPTED original with no paid deposit is replaced too (its open checkout is closed); the client must accept the new one.
+    await q.query(`update payments set status = 'abandoned', failure_reason = 'quotation superseded' where status = 'pending' and quotation_id in (select id from quotations where enquiry_id = $1 and id <> $2 and kind = $3 and status in ('approved','issued','accepted'))`, [cur.enquiry_id, quoteId, cur.kind]);
+    await q.query(`update quotations set status='superseded' where enquiry_id=$1 and id<>$2 and kind=$3 and (status in ('approved','issued') or (status = 'accepted' and kind = 'original'))`, [cur.enquiry_id, quoteId, cur.kind]);
     await q.query(`update quotations set status='issued', issued_at=now() where id=$1`, [quoteId]);
     await audit(q, actor, 'quotation.issue', 'quotation', quoteId, { version: cur.version, hash });
     return { hash, enquiry: enq, quote: cur };

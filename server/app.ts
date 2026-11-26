@@ -9,7 +9,7 @@ import { authRoutes, meRoutes } from './routes/auth';
 import { clientRoutes } from './routes/client';
 import { adminRoutes } from './routes/admin';
 import { projectRoutes } from './routes/projects';
-import { settlePayment, verifyPaystackSignature } from './lib/payments';
+import { acceptWebhook } from './lib/webhooks';
 
 export function createApp(db: Db) {
   const app = express();
@@ -20,14 +20,9 @@ export function createApp(db: Db) {
   // Payment webhook: raw body is required to verify the provider signature, so it is mounted before express.json().
   app.post('/api/payments/webhook', express.raw({ type: '*/*', limit: '1mb' }), async (req, res, next) => {
     try {
-      const raw = req.body as Buffer;
-      if (!Buffer.isBuffer(raw) || !verifyPaystackSignature(raw, req.headers['x-paystack-signature'] as string | undefined)) return res.status(401).json({ error: 'Invalid signature' });
-      const evt = JSON.parse(raw.toString('utf8'));
-      if (evt.event === 'charge.success' && evt.data?.reference) {
-        const out = await settlePayment(db, String(evt.data.reference), { providerEventId: `${evt.event}:${evt.data.id}`, event: evt.event, amount: Number(evt.data.amount), currency: String(evt.data.currency), raw: evt });
-        return res.json({ received: true, result: out.status });
-      }
-      res.json({ received: true, ignored: true });
+      const raw = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      const out = await acceptWebhook(db, raw, req.headers);
+      res.status(out.status).json(out.body);
     } catch (e) { next(e); }
   });
 

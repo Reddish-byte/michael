@@ -13,7 +13,8 @@ import { BUDGET_BANDS, CATEGORIES, Category, QUESTIONS, TIMELINES, validateAnswe
 import { CLIENT_EDITABLE, canTransition, Status } from '../../shared/workflow';
 import { CATEGORIES as ASSET_CATEGORIES, safeName, scanBuffer, validateUpload } from '../lib/files';
 import { latestAssessment, loadAnswers, runAssessment } from '../lib/assess';
-import { initPayment, settlePayment, verifyWithProvider } from '../lib/payments';
+import { applyProviderStatus, initPayment, settleMock, settleVerified } from '../lib/payments';
+import { verifyTransaction } from '../lib/paystack';
 import { config as cfg } from '../config';
 
 export const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: config.maxUploadBytes, files: 1 } });
@@ -203,7 +204,7 @@ export function clientRoutes(db: Db) {
 
   r.post('/quotations/:id/pay', rateLimit('pay-init', 20, 3_600_000, (q) => q.user!.id), async (req, res) => {
     const { kind } = parse(z.object({ kind: z.enum(['deposit', 'balance', 'change']) }), req.body);
-    const qt = await db.one<any>('select q.*, e.user_id, e.status as enq_status from quotations q join enquiries e on e.id = q.enquiry_id where q.id = $1', [uuidParam(req.params.id)]);
+    const qt = await db.one<any>('select q.*, e.user_id, e.status as enq_status, e.ref as enq_ref from quotations q join enquiries e on e.id = q.enquiry_id where q.id = $1', [uuidParam(req.params.id)]);
     if (!qt || qt.user_id !== req.user!.id) throw new HttpError(404, 'Not found');
     if (qt.status !== 'accepted') throw new HttpError(409, 'Accept the quotation and agreement first.');
     const paid = await db.query<any>(`select kind from payments where quotation_id = $1 and status = 'paid'`, [qt.id]);
@@ -212,21 +213,29 @@ export function clientRoutes(db: Db) {
     if (kind === 'deposit') { if (qt.kind !== 'original') throw new HttpError(400, 'Use the change payment'); if (qt.enq_status !== 'awaiting_payment') throw new HttpError(409, 'Deposit is not due.'); amount = qt.deposit_kobo; }
     else if (kind === 'balance') { if (qt.kind !== 'original' || !paid.some((p) => p.kind === 'deposit')) throw new HttpError(409, 'Deposit must be paid first.'); amount = qt.balance_kobo; }
     else { if (qt.kind !== 'change') throw new HttpError(400, 'Not a change quotation'); amount = qt.total_kobo; }
-    // Reuse a still-pending payment link for the same kind instead of stacking new ones.
-    res.json(await initPayment(db, { quotationId: qt.id, kind, email: req.user!.email, enquiryId: qt.enquiry_id, amountKobo: amount }));
+    // The amount is ALWAYS the server-held figure for this exact accepted quotation. An open checkout is reused, never duplicated.
+    res.json(await initPayment(db, { quotationId: qt.id, kind, email: req.user!.email, enquiryId: qt.enquiry_id, enquiryRef: qt.enq_ref, amountKobo: amount }));
   });
 
-  r.get('/payments/verify', async (req, res) => {
-    const ref = String(req.query.reference ?? '');
+  /**
+   * Called by the checkout return page. The redirect proves nothing: we ask Paystack from the server and validate the
+   * answer. A network failure or unreadable answer leaves the payment unpaid and tells the client to keep waiting.
+   */
+  r.get('/payments/verify', rateLimit('pay-verify', 40, 60_000, (q) => `${q.user!.id}:${String(q.query.reference ?? '').slice(0, 80)}`), async (req, res) => {
+    const ref = String(req.query.reference ?? '').slice(0, 120);
     const p = await db.one<any>('select p.*, e.user_id from payments p join enquiries e on e.id = p.enquiry_id where p.reference = $1', [ref]);
     if (!p || (p.user_id !== req.user!.id && req.user!.role !== 'admin')) throw new HttpError(404, 'Not found');
-    if (p.status !== 'paid' && cfg.paymentMode === 'paystack') {
-      const v = await verifyWithProvider(ref);
-      if (v.ok) await settlePayment(db, ref, { providerEventId: `verify:${v.id}`, event: 'verify', amount: v.amount ?? 0, currency: v.currency ?? '', raw: v.raw });
+    let providerUnreachable = false;
+    if (p.status === 'pending' && p.provider === 'paystack') {
+      let v;
+      try { v = await verifyTransaction(ref); } catch { v = { kind: 'error' as const, message: 'unavailable' }; }
+      if (v.kind === 'error') providerUnreachable = true;
+      else if (v.kind === 'success') await settleVerified(db, ref, { source: 'verify', tx: v.tx });
+      else await applyProviderStatus(db, ref, v);
     }
-    const fresh = await db.one<any>('select id, kind, amount_kobo, status, reference, paid_at, receipt_no, quotation_id from payments where reference = $1', [ref]);
-    const proj = await db.one('select id from projects where enquiry_id = $1', [p.enquiry_id]);
-    res.json({ payment: fresh, project_id: proj?.id ?? null });
+    const fresh = await db.one<any>('select id, kind, amount_kobo, status, provider_status, failure_reason, reference, paid_at, receipt_no, quotation_id from payments where reference = $1', [ref]);
+    const proj = fresh.status === 'paid' ? await db.one('select id from projects where enquiry_id = $1', [p.enquiry_id]) : null;
+    res.json({ payment: fresh, project_id: proj?.id ?? null, provider_unreachable: providerUnreachable });
   });
 
   // Development-only stand-in for the provider. Disabled unless PAYMENT_MODE=mock AND not production.
@@ -235,8 +244,7 @@ export function clientRoutes(db: Db) {
     const { reference } = parse(z.object({ reference: z.string().max(100) }), req.body);
     const p = await db.one<any>('select p.*, e.user_id from payments p join enquiries e on e.id = p.enquiry_id where p.reference = $1', [reference]);
     if (!p || p.user_id !== req.user!.id) throw new HttpError(404, 'Not found');
-    const out = await settlePayment(db, reference, { providerEventId: `mock:${reference}`, event: 'mock.success', amount: p.amount_kobo, currency: p.currency, raw: { mock: true } });
-    res.json(out);
+    res.json(await settleMock(db, reference));
   });
 
   r.get('/payments', async (req, res) => {

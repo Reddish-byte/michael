@@ -1,71 +1,143 @@
 import crypto from 'node:crypto';
 import { config } from '../config';
-import type { Db } from './db';
+import type { Db, Q } from './db';
 import { audit, notify, notifyAdmins, makeRef } from './audit';
 import { sendMail } from './mail';
 import { canTransition } from '../../shared/workflow';
-import { safeEqual } from './security';
+import { HttpError } from './http';
+import { initializeTransaction, verifyTransaction, ProviderTx, VerifyOutcome } from './paystack';
+
+export { verifyLegacyPaystackSignature as verifyPaystackSignature } from './paystackSignature'; // kept for backwards compatibility
 
 export type PayKind = 'deposit' | 'balance' | 'change';
+type Settlement = 'paid' | 'already_paid' | 'mismatch' | 'unknown_reference' | 'needs_review';
 
-export function verifyPaystackSignature(rawBody: Buffer, signature: string | undefined, secret = config.paystackSecret): boolean {
-  if (!secret || !signature) return false;
-  const expected = crypto.createHmac('sha512', secret).update(rawBody).digest('hex');
-  return safeEqual(expected, signature);
-}
+const isUniqueViolation = (e: any) => e?.code === '23505';
 
-export async function initPayment(db: Db, opts: { quotationId: string; kind: PayKind; email: string; enquiryId: string; amountKobo: number }) {
-  if (opts.amountKobo <= 0) throw Object.assign(new Error('Nothing to pay'), { status: 422 });
-  const reference = makeRef('PAY') + crypto.randomBytes(3).toString('hex').toUpperCase();
-  let authUrl: string | null = null;
-  if (config.paymentMode === 'mock') {
-    if (config.isProd) throw new Error('Mock payments disabled in production');
-    authUrl = `${config.appUrl}/app/pay/mock?reference=${reference}`;
-  } else {
-    if (!config.paystackSecret) throw Object.assign(new Error('Payments are not configured yet (PAYSTACK_SECRET_KEY missing).'), { status: 503 });
-    const r = await fetch('https://api.paystack.co/transaction/initialize', {
-      method: 'POST', headers: { Authorization: `Bearer ${config.paystackSecret}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: opts.email, amount: opts.amountKobo, currency: 'NGN', reference, callback_url: `${config.appUrl}/app/pay/return` }),
-    });
-    const j: any = await r.json().catch(() => ({}));
-    if (!r.ok || !j.status) throw Object.assign(new Error('Payment provider rejected the request'), { status: 502 });
-    authUrl = j.data.authorization_url;
+/**
+ * Open a hosted checkout for ONE quotation + kind. The amount is supplied by the server (never the client).
+ * At most one open (pending) checkout exists per quotation+kind (enforced by a partial unique index), so repeated
+ * or concurrent clicks reuse the same link instead of stacking duplicate pending payments.
+ */
+export async function initPayment(db: Db, opts: { quotationId: string; kind: PayKind; email: string; enquiryId: string; enquiryRef: string; amountKobo: number }) {
+  if (!Number.isInteger(opts.amountKobo) || opts.amountKobo <= 0) throw new HttpError(422, 'Nothing to pay');
+  const mode = config.paymentMode;
+  if (mode === 'mock' && config.isProd) throw new Error('Mock payments disabled in production');
+  const reuseMs = config.pendingReuseMinutes * 60_000;
+
+  // 1) existing open checkout: reuse if fresh, otherwise reconcile it with the provider first (it may actually have been paid).
+  const open = await db.query<any>(`select * from payments where quotation_id = $1 and kind = $2 and status = 'pending' order by created_at desc`, [opts.quotationId, opts.kind]);
+  for (const p of open) {
+    const young = p.provider === mode && Date.now() - new Date(p.created_at).getTime() < reuseMs;
+    if (young && p.authorization_url) return { reference: p.reference as string, authorization_url: p.authorization_url as string, reused: true };
+    // A young row without a URL is another request mid-initialisation: never treat it as stale (that would spawn a second checkout).
+    if (young) throw new HttpError(409, 'Your checkout is being prepared — please try again in a moment.');
+    await retireStale(db, p);
   }
-  await db.query(`insert into payments (quotation_id, enquiry_id, kind, amount_kobo, reference, provider, authorization_url) values ($1,$2,$3,$4,$5,$6,$7)`,
-    [opts.quotationId, opts.enquiryId, opts.kind, opts.amountKobo, reference, config.paymentMode, authUrl]);
-  return { reference, authorization_url: authUrl };
+
+  // 2) create exactly one pending row (unique index guards against a concurrent twin).
+  const reference = makeRef('PAY') + crypto.randomBytes(3).toString('hex').toUpperCase();
+  const metadata = { quotation_id: opts.quotationId, payment_kind: opts.kind, enquiry_ref: opts.enquiryRef, enquiry_id: opts.enquiryId, app: 'creston',
+    custom_fields: [{ display_name: 'Project reference', variable_name: 'enquiry_ref', value: opts.enquiryRef }, { display_name: 'Payment', variable_name: 'payment_kind', value: opts.kind }] };
+  let row: any;
+  try {
+    row = await db.one<any>(`insert into payments (quotation_id, enquiry_id, kind, amount_kobo, reference, provider, metadata) values ($1,$2,$3,$4,$5,$6,$7::jsonb) returning id`,
+      [opts.quotationId, opts.enquiryId, opts.kind, opts.amountKobo, reference, mode, JSON.stringify(metadata)]);
+  } catch (e) {
+    if (!isUniqueViolation(e)) throw e;
+    const twin = await db.one<any>(`select reference, authorization_url from payments where quotation_id = $1 and kind = $2 and status = 'pending'`, [opts.quotationId, opts.kind]);
+    if (twin?.authorization_url) return { reference: twin.reference as string, authorization_url: twin.authorization_url as string, reused: true };
+    throw new HttpError(409, 'Your checkout is being prepared — please try again in a moment.');
+  }
+
+  // 3) provider initialisation (hosted checkout preserved). On failure the row is closed, never left dangling.
+  try {
+    if (mode === 'mock') {
+      const url = `${config.appUrl}/app/pay/mock?reference=${reference}`;
+      await db.query('update payments set authorization_url = $2 where id = $1', [row.id, url]);
+      return { reference, authorization_url: url, reused: false };
+    }
+    const init = await initializeTransaction({ email: opts.email, amountKobo: opts.amountKobo, reference, callbackUrl: `${config.appUrl}/app/pay/return`, metadata });
+    await db.query('update payments set authorization_url = $2, access_code = $3 where id = $1', [row.id, init.authorization_url, init.access_code]);
+    return { reference, authorization_url: init.authorization_url, reused: false };
+  } catch (e) {
+    await db.query(`update payments set status = 'failed', failure_reason = 'checkout initialisation failed' where id = $1 and status = 'pending'`, [row.id]);
+    throw e;
+  }
 }
 
-/** Server-to-server verification with Paystack. A browser redirect alone never marks anything paid. */
-export async function verifyWithProvider(reference: string): Promise<{ ok: boolean; amount?: number; currency?: string; id?: string; raw?: any }> {
-  const r = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, { headers: { Authorization: `Bearer ${config.paystackSecret}` } });
-  const j: any = await r.json().catch(() => ({}));
-  if (!r.ok || !j.status) return { ok: false, raw: j };
-  return { ok: j.data?.status === 'success', amount: j.data?.amount, currency: j.data?.currency, id: String(j.data?.id ?? ''), raw: j };
+/** A pending checkout that is too old to reuse: ask the provider what happened before retiring it. Never retires on a network error. */
+async function retireStale(db: Db, p: any) {
+  if (p.provider === 'mock' || config.paymentMode === 'mock') { await markUnpaid(db, p.reference, 'abandoned', 'abandoned', 'checkout expired'); return; }
+  const v = await verifyTransaction(p.reference);
+  if (v.kind === 'error') throw new HttpError(503, 'Could not confirm the status of your earlier checkout with the payment provider. Please try again shortly.');
+  if (v.kind === 'success') { const r = await settleVerified(db, p.reference, { source: 'verify', tx: v.tx }); if (r.status === 'paid' || r.status === 'already_paid') throw new HttpError(409, 'This payment has already been completed.'); throw new HttpError(409, 'This payment needs review by the studio.'); }
+  if (v.kind === 'pending') throw new HttpError(409, 'A payment for this quotation is still in progress.');
+  await applyProviderStatus(db, p.reference, v);
+}
+
+/** Record a non-success provider answer. Never moves a payment to paid. */
+export async function applyProviderStatus(db: Db, reference: string, v: VerifyOutcome) {
+  if (v.kind === 'failed') return markUnpaid(db, reference, 'failed', v.status, 'payment failed at the provider');
+  if (v.kind === 'abandoned') return markUnpaid(db, reference, 'abandoned', v.status, 'checkout abandoned');
+  if (v.kind === 'not_found') return markUnpaid(db, reference, 'abandoned', 'not_found', 'checkout never started');
+  if (v.kind === 'reversed') return markUnpaid(db, reference, 'failed', v.status, 'payment reversed');
+  if (v.kind === 'pending') await db.query(`update payments set provider_status = $2, last_checked_at = now() where reference = $1 and status = 'pending'`, [reference, v.status]);
+}
+
+async function markUnpaid(db: Q, reference: string, status: 'failed' | 'abandoned', providerStatus: string, reason: string) {
+  await db.query(`update payments set status = $2, provider_status = $3, failure_reason = $4, last_checked_at = now() where reference = $1 and status = 'pending'`, [reference, status, providerStatus, reason]);
 }
 
 /**
- * Idempotent settlement. Safe to call from webhook, verify endpoint, or both, any number of times.
- * Amount and currency must match what we asked the provider to charge.
+ * Idempotent settlement. Callable from verify, webhook-processing and mock-confirm, any number of times, in any order.
+ * Money is accepted ONLY if the provider-confirmed transaction matches our record on reference, status, amount and
+ * currency (and metadata quotation if present). Everything else leaves the payment unpaid.
  */
-export async function settlePayment(db: Db, reference: string, evidence: { providerEventId: string; event: string; amount: number; currency: string; raw: unknown }) {
+export async function settleVerified(db: Db, reference: string, evidence: { source: 'verify' | 'webhook' | 'mock'; tx: ProviderTx }): Promise<{ status: Settlement }> {
   return db.tx(async (q) => {
     const p = await q.one<any>('select * from payments where reference = $1 for update', [reference]);
     if (!p) return { status: 'unknown_reference' as const };
-    const dup = await q.one('select 1 from payment_transactions where provider = $1 and provider_event_id = $2', [p.provider, evidence.providerEventId]);
-    if (!dup) await q.query('insert into payment_transactions (payment_id, provider, provider_event_id, event, amount_kobo, verified, raw) values ($1,$2,$3,$4,$5,$6,$7::jsonb) on conflict do nothing',
-      [p.id, p.provider, evidence.providerEventId, evidence.event, evidence.amount, true, JSON.stringify(evidence.raw)]);
-    if (p.status === 'paid') return { status: 'already_paid' as const, payment: p };
-    if (Number(evidence.amount) !== Number(p.amount_kobo) || evidence.currency !== p.currency) {
-      await audit(q, null, 'payment.mismatch', 'payment', p.id, { expected: p.amount_kobo, got: evidence.amount, currency: evidence.currency });
+    const { tx } = evidence;
+    const eventId = `${evidence.source}:${tx.id || reference}:${tx.status}`;
+    const ledger = (verified: boolean, outcome: string) => q.query(
+      'insert into payment_transactions (payment_id, provider, provider_event_id, event, amount_kobo, verified, outcome, raw) values ($1,$2,$3,$4,$5,$6,$7,$8::jsonb) on conflict do nothing',
+      [p.id, p.provider, `${eventId}:${outcome}`, `provider.${tx.status || 'unknown'}`, Number.isFinite(tx.amount) ? tx.amount : null, verified, outcome, JSON.stringify(tx.raw ?? {})]);
+
+    if (p.status === 'paid') { await ledger(true, 'already_paid'); return { status: 'already_paid' as const }; }
+
+    const metaQuote = tx.metadata && typeof tx.metadata === 'object' ? tx.metadata.quotation_id : undefined;
+    const problems: string[] = [];
+    if (tx.status !== 'success') problems.push(`status:${tx.status}`);
+    if (tx.reference !== p.reference) problems.push('reference');
+    if (!Number.isInteger(tx.amount) || tx.amount !== Number(p.amount_kobo)) problems.push('amount');
+    if (tx.currency !== p.currency) problems.push('currency');
+    if (metaQuote !== undefined && metaQuote !== p.quotation_id) problems.push('metadata');
+    if (problems.length) {
+      await ledger(false, 'rejected:' + problems.join(','));
+      await audit(q, null, 'payment.rejected', 'payment', p.id, { problems, expected_amount: p.amount_kobo, got_amount: tx.amount, expected_currency: p.currency, got_currency: tx.currency, source: evidence.source });
       return { status: 'mismatch' as const };
     }
-    const receipt = 'RCPT-' + p.reference.replace(/^PAY-/, '');
-    await q.query(`update payments set status='paid', paid_at=now(), receipt_no=$2 where id=$1`, [p.id, receipt]);
-    await audit(q, null, 'payment.paid', 'payment', p.id, { reference, kind: p.kind, amount: p.amount_kobo });
 
     const enq = await q.one<any>('select e.*, u.email, u.name from enquiries e join users u on u.id = e.user_id where e.id = $1', [p.enquiry_id]);
     const qt = await q.one<any>('select * from quotations where id = $1', [p.quotation_id]);
+    const accepted = qt.status === 'accepted' && !!(await q.one('select 1 from acceptances where quotation_id = $1', [qt.id]));
+    const already = await q.one('select 1 from payments where quotation_id = $1 and kind = $2 and status = $3 and id <> $4', [p.quotation_id, p.kind, 'paid', p.id]);
+    if (!accepted || already) {
+      // Genuine money arrived but it cannot be applied (quotation superseded, or this kind is already paid → possible double charge).
+      const why = !accepted ? 'quotation is no longer accepted' : 'this payment kind was already paid (possible double charge)';
+      await q.query(`update payments set status = 'needs_review', provider_status = 'success', failure_reason = $2, last_checked_at = now() where id = $1`, [p.id, why]);
+      await ledger(true, 'needs_review');
+      await audit(q, null, 'payment.needs_review', 'payment', p.id, { reason: why, reference });
+      await notifyAdmins(q, 'payment', `Payment needs review — ${enq.ref}`, `${why}. Reference ${reference}. Refund or reconcile manually.`, `/admin/enquiries/${enq.id}`);
+      return { status: 'needs_review' as const };
+    }
+
+    const receipt = 'RCPT-' + p.reference.replace(/^PAY-/, '');
+    await q.query(`update payments set status = 'paid', paid_at = now(), receipt_no = $2, provider_status = 'success', failure_reason = null, last_checked_at = now() where id = $1`, [p.id, receipt]);
+    await ledger(true, 'accepted');
+    await audit(q, null, 'payment.paid', 'payment', p.id, { reference, kind: p.kind, amount: p.amount_kobo, source: evidence.source });
+
     if (p.kind === 'deposit') {
       if (canTransition(enq.status, 'deposit_paid')) await q.query(`update enquiries set status='deposit_paid', updated_at=now() where id=$1`, [enq.id]);
       let proj = await q.one<any>('select * from projects where enquiry_id = $1', [enq.id]);
@@ -84,4 +156,11 @@ export async function settlePayment(db: Db, reference: string, evidence: { provi
     }
     return { status: 'paid' as const };
   });
+}
+
+/** Development stand-in for the provider (PAYMENT_MODE=mock). Runs through the SAME validation as a real settlement. */
+export async function settleMock(db: Db, reference: string) {
+  const p = await db.one<any>('select * from payments where reference = $1', [reference]);
+  if (!p) return { status: 'unknown_reference' as const };
+  return settleVerified(db, reference, { source: 'mock', tx: { reference, amount: Number(p.amount_kobo), currency: p.currency, id: 'mock', status: 'success', metadata: null, raw: { mock: true } } });
 }

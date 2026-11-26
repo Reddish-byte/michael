@@ -1,0 +1,112 @@
+import crypto from 'node:crypto';
+import { config } from '../config';
+import type { Db } from './db';
+import { audit, notifyAdmins } from './audit';
+import { verifyLegacyPaystackSignature, verifyPaystackV1, SigFailure } from './paystackSignature';
+import { verifyTransaction } from './paystack';
+import { applyProviderStatus, settleMock, settleVerified } from './payments';
+
+const MAX_ATTEMPTS = 8;
+
+/** In-memory ring of recent rejected deliveries (header NAMES and reason only — never values) for operator diagnostics. */
+export const rejectedDeliveries: { at: string; reason: string; headers: string[] }[] = [];
+function noteRejection(reason: string, headers: Record<string, unknown>) {
+  const names = Object.keys(headers).filter((h) => /signature/i.test(h));
+  rejectedDeliveries.unshift({ at: new Date().toISOString(), reason, headers: names }); rejectedDeliveries.length = Math.min(rejectedDeliveries.length, 20);
+  console.warn(`[webhook] rejected delivery: ${reason}${names.length ? ` (signature headers present: ${names.join(', ')})` : ' (no signature header)'}`);
+}
+
+export type Accepted = { status: number; body: Record<string, unknown>; eventId?: string };
+
+/**
+ * Authenticate and durably accept a webhook. Signature is verified over the RAW bytes before anything is trusted.
+ * Returns 200 only after the event is stored; processing happens afterwards (and is retried if it fails).
+ */
+export async function acceptWebhook(db: Db, raw: Buffer, headers: Record<string, string | string[] | undefined>): Promise<Accepted> {
+  const v1 = headers['paystack-signature']; const legacy = headers['x-paystack-signature'];
+  let scheme: 'v1' | 'legacy';
+  if (typeof v1 === 'string' && v1) {
+    if (!config.paystackWebhookSecret) { noteRejection('no_secret', headers); return { status: 503, body: { error: 'Webhook signing secret is not configured' } }; }
+    const r = verifyPaystackV1(raw, v1, config.paystackWebhookSecret, { toleranceSeconds: config.webhookToleranceSeconds });
+    if (!r.ok) { noteRejection((r as { reason: SigFailure }).reason, headers); return { status: 401, body: { error: 'Invalid signature' } }; }
+    scheme = 'v1';
+  } else if (typeof legacy === 'string' && legacy) {
+    if (!config.acceptLegacySignature) { noteRejection('legacy_signature_only_and_disabled', headers); return { status: 401, body: { error: 'Invalid signature' } }; }
+    if (!verifyLegacyPaystackSignature(raw, legacy, config.paystackSecret)) { noteRejection('legacy_mismatch', headers); return { status: 401, body: { error: 'Invalid signature' } }; }
+    scheme = 'legacy';
+  } else { noteRejection('missing', headers); return { status: 401, body: { error: 'Invalid signature' } }; }
+
+  let evt: any; try { evt = JSON.parse(raw.toString('utf8')); } catch { return { status: 400, body: { error: 'Invalid JSON' } }; }
+  if (!evt || typeof evt.event !== 'string') return { status: 400, body: { error: 'Invalid event' } };
+  const sha = crypto.createHash('sha256').update(raw).digest('hex');
+  const eventId = evt.data?.id != null ? `${evt.event}:${evt.data.id}` : `${evt.event}:${sha}`;
+  const reference = typeof evt.data?.reference === 'string' ? evt.data.reference : null;
+  const row = await db.one<{ id: string }>(
+    `insert into webhook_events (provider, provider_event_id, event, reference, payload, signature_scheme, raw_sha256) values ('paystack',$1,$2,$3,$4::jsonb,$5,$6)
+     on conflict (provider, provider_event_id) do nothing returning id`, [eventId, evt.event, reference, JSON.stringify(evt), scheme, sha]);
+  if (!row) return { status: 200, body: { received: true, duplicate: true }, eventId };
+  setImmediate(() => { processWebhookEvent(db, row.id).catch((e) => console.error('[webhook] processing error', e?.message ?? e)); });
+  return { status: 200, body: { received: true }, eventId: row.id };
+}
+
+/** Claim, verify with Paystack and settle one stored event. Safe to run concurrently / repeatedly. */
+export async function processWebhookEvent(db: Db, id: string): Promise<string> {
+  const ev = await db.one<any>(
+    `update webhook_events set processing_started_at = now(), attempts = attempts + 1 where id = $1 and processed_at is null
+       and (processing_started_at is null or processing_started_at < now() - interval '2 minutes') returning *`, [id]);
+  if (!ev) return 'skipped';
+  const finish = async (outcome: string) => { await db.query('update webhook_events set processed_at = now(), outcome = $2, last_error = null where id = $1', [id, outcome]); return outcome; };
+  const retry = async (why: string) => {
+    if (ev.attempts >= MAX_ATTEMPTS) {
+      await db.query(`update webhook_events set processed_at = now(), outcome = 'gave_up', last_error = $2 where id = $1`, [id, why]);
+      await notifyAdmins(db, 'payment', 'A payment webhook could not be processed', `Event ${ev.event} for ${ev.reference ?? 'unknown'} failed ${ev.attempts} times (${why}).`);
+      return 'gave_up';
+    }
+    const delay = Math.min(3600, 15 * 2 ** ev.attempts);
+    await db.query(`update webhook_events set processing_started_at = null, next_attempt_at = now() + ($2 || ' seconds')::interval, last_error = $3 where id = $1`, [id, String(delay), why]);
+    return 'retry';
+  };
+  try {
+    if (!ev.event.startsWith('charge.') || !ev.reference) return await finish('ignored');
+    const p = await db.one<any>('select * from payments where reference = $1', [ev.reference]);
+    if (!p) return await finish('unknown_reference');
+    const data = ev.payload?.data ?? {};
+
+    if (p.provider === 'mock') { // development only: a signed event for a mock payment settles via the mock path
+      if (config.isProd) return await finish('mock_payment_rejected_in_production');
+      if (ev.event !== 'charge.success') return await finish('ignored');
+      const r = await settleMock(db, ev.reference); return await finish(r.status);
+    }
+
+    // Real payments: never trust the webhook alone — ask Paystack.
+    const v = await verifyTransaction(ev.reference);
+    if (v.kind === 'error') return await retry(v.message);
+    if (v.kind === 'success') {
+      if (ev.event === 'charge.success') {
+        // the signed payload must agree with what Paystack confirms
+        if (data.reference !== v.tx.reference || Number(data.amount) !== v.tx.amount || String(data.currency) !== v.tx.currency) {
+          await audit(db, null, 'webhook.payload_disagrees_with_provider', 'payment', p.id, { reference: ev.reference });
+          return await finish('payload_disagrees_with_provider');
+        }
+      }
+      const r = await settleVerified(db, ev.reference, { source: 'webhook', tx: v.tx });
+      return await finish(r.status);
+    }
+    await applyProviderStatus(db, ev.reference, v);
+    return await finish(`provider_${v.kind}`);
+  } catch (e: any) {
+    return retry(String(e?.message ?? e).slice(0, 300));
+  }
+}
+
+export async function processPendingWebhookEvents(db: Db, limit = 20): Promise<number> {
+  const due = await db.query<{ id: string }>(`select id from webhook_events where processed_at is null and next_attempt_at <= now() and attempts < $1 order by received_at limit $2`, [MAX_ATTEMPTS + 1, limit]);
+  let n = 0; for (const e of due) { const r = await processWebhookEvent(db, e.id); if (r !== 'skipped') n++; }
+  return n;
+}
+
+/** Background retry loop for events whose processing failed (e.g. Paystack was unreachable). */
+export function startWebhookWorker(db: Db, everyMs = 30_000) {
+  const t = setInterval(() => { processPendingWebhookEvents(db).catch((e) => console.error('[webhook-worker]', e?.message ?? e)); }, everyMs);
+  t.unref(); return () => clearInterval(t);
+}

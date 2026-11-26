@@ -9,12 +9,14 @@ import { useAuth } from '../../lib/auth';
 /** Landing page after the provider redirect. The redirect proves nothing — we ask the server to verify. */
 export function PayReturn() {
   const [sp] = useSearchParams(); const ref = sp.get('reference') || sp.get('trxref') || ''; const nav = useNavigate();
-  const [state, setState] = useState<'checking' | 'paid' | 'pending' | 'error'>('checking'); const [msg, setMsg] = useState('');
+  const [state, setState] = useState<'checking' | 'paid' | 'pending' | 'failed' | 'review' | 'error'>('checking'); const [msg, setMsg] = useState(''); const [enqId, setEnqId] = useState('');
   useEffect(() => {
     let tries = 0, stop = false;
     const run = async () => {
       try {
         const r = await api(`/payments/verify?reference=${encodeURIComponent(ref)}`);
+        if (r.payment.status === 'failed' || r.payment.status === 'abandoned') { setState('failed'); setMsg(r.payment.failure_reason || ''); return; }
+        if (r.payment.status === 'needs_review') { setState('review'); return; }
         if (r.payment.status === 'paid') { setState('paid'); setTimeout(() => nav(r.project_id && r.payment.kind === 'deposit' ? `/app/projects/${r.project_id}/welcome` : r.project_id ? `/app/projects/${r.project_id}` : '/app', { replace: true }), 900); return; }
       } catch (e) { setMsg(errMsg(e)); setState('error'); return; }
       if (++tries < 12 && !stop) setTimeout(run, 2500); else setState('pending');
@@ -25,7 +27,9 @@ export function PayReturn() {
   return (<div className="cine"><div className="cine__light" /><div className="cine__in">
     {state === 'checking' && <><p className="eyebrow">Verifying payment</p><h1 className="plain">One moment…</h1><p className="muted">We’re confirming your payment securely with the provider.</p></>}
     {state === 'paid' && <><p className="eyebrow ok">Payment verified</p><h1 className="plain">Confirmed.</h1></>}
-    {state === 'pending' && <><h1 className="plain">Still waiting for confirmation</h1><p className="muted">Your bank hasn’t confirmed yet. You’ll be notified as soon as it does — you won’t be charged twice.</p><Link className="btn" to="/app">Back to portal</Link></>}
+    {state === 'failed' && <><h1 className="plain">Payment not completed</h1><p className="muted">No money was taken for this attempt{msg ? ` (${msg})` : ''}. You can start the payment again from your quotation.</p><Link className="btn" to="/app">Back to portal</Link></>}
+    {state === 'review' && <><h1 className="plain">We received your payment</h1><p className="muted">It needs a quick manual check by the studio before it can be applied. You don’t need to pay again — you’ll be contacted shortly.</p><Link className="btn" to="/app">Back to portal</Link></>}
+    {state === 'pending' && <><h1 className="plain">Still waiting for confirmation</h1><p className="muted">We couldn’t get a confirmation yet (your bank, or our link to the payment provider, may be slow). Nothing has been marked as paid. You’ll be notified as soon as it is confirmed — please don’t pay again.</p><Link className="btn" to="/app">Back to portal</Link></>}
     {state === 'error' && <><h1 className="plain">We couldn’t check that payment</h1><p className="muted">{msg}</p><Link className="btn" to="/app">Back to portal</Link></>}
   </div></div>);
 }

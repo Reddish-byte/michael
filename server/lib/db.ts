@@ -30,6 +30,11 @@ const wrap = (run: (sql: string, params?: unknown[]) => Promise<any[]>): Q => ({
   async one(sql, params) { const r = norm(await run(sql, params)); return r[0] ?? null; },
 });
 
+const migrationFiles = () => {
+  const dir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'migrations');
+  return fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith('.sql')).sort().map((f) => ({ name: f, sql: fs.readFileSync(path.join(dir, f), 'utf8') })) : [];
+};
+
 const schemaSql = () => fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'schema.sql'), 'utf8');
 
 export async function openDb(opts: { memory?: boolean } = {}): Promise<Db> {
@@ -52,6 +57,13 @@ export async function openDb(opts: { memory?: boolean } = {}): Promise<Db> {
       close: () => pool.end(),
     };
     await pool.query(schemaSql());
+    await pool.query('create table if not exists schema_migrations (name text primary key, applied_at timestamptz not null default now())');
+    for (const m of migrationFiles()) {
+      if ((await pool.query('select 1 from schema_migrations where name = $1', [m.name])).rowCount) continue;
+      const c = await pool.connect();
+      try { await c.query('begin'); await c.query(m.sql); await c.query('insert into schema_migrations (name) values ($1)', [m.name]); await c.query('commit'); }
+      catch (e) { await c.query('rollback'); throw e; } finally { c.release(); }
+    }
   } else {
     const { PGlite } = await import('@electric-sql/pglite');
     if (!opts.memory) fs.mkdirSync(config.pgliteDir, { recursive: true });
@@ -64,6 +76,12 @@ export async function openDb(opts: { memory?: boolean } = {}): Promise<Db> {
       close: () => lite.close(),
     };
     await lite.exec(schemaSql());
+    await lite.exec('create table if not exists schema_migrations (name text primary key, applied_at timestamptz not null default now())');
+    for (const m of migrationFiles()) {
+      const done = await lite.query('select 1 from schema_migrations where name = $1', [m.name]);
+      if (done.rows.length) continue;
+      await lite.transaction(async (t) => { await t.exec(m.sql); await t.query('insert into schema_migrations (name) values ($1)', [m.name]); });
+    }
   }
   return db;
 }

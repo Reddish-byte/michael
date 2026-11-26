@@ -24,10 +24,13 @@ async function upsertUser(db: Db, e: string, extra: { name?: string | null; goog
   return u;
 }
 
+/** Test harnesses (many sign-ins from one IP) can scale the auth limits; production leaves this unset (= 1). */
+const K = Math.max(1, Number(process.env.AUTH_RATE_LIMIT_MULTIPLIER ?? 1) || 1);
+
 export function authRoutes(db: Db) {
   const r = Router();
 
-  r.post('/request', rateLimit('auth-ip', 10, 10 * 60_000), async (req, res) => {
+  r.post('/request', rateLimit('auth-ip', 10 * K, 10 * 60_000), async (req, res) => {
     const { email: e } = parse(z.object({ email }), req.body);
     const perEmail = await db.one<{ c: number }>(`select count(*)::int as c from auth_codes where lower(email) = $1 and created_at > now() - interval '10 minutes'`, [e]);
     if (perEmail && perEmail.c >= 4) throw new HttpError(429, 'Too many codes requested. Try again in a few minutes.');
@@ -49,7 +52,7 @@ export function authRoutes(db: Db) {
     res.json({ user: { id: u.id, email: u.email, name: u.name, role: u.role } });
   };
 
-  r.post('/verify', rateLimit('verify-ip', 20, 10 * 60_000), async (req, res) => {
+  r.post('/verify', rateLimit('verify-ip', 20 * K, 10 * 60_000), async (req, res) => {
     const { email: e, code } = parse(z.object({ email, code: z.string().regex(/^\d{6}$/) }), req.body);
     const row = await db.one<any>(`select * from auth_codes where lower(email) = $1 and consumed_at is null and expires_at > now() order by created_at desc limit 1`, [e]);
     if (!row || row.attempts >= 5) throw new HttpError(401, 'Code expired or too many attempts. Request a new one.');
@@ -61,14 +64,14 @@ export function authRoutes(db: Db) {
     await finish(req, res, e);
   });
 
-  r.post('/link', rateLimit('link-ip', 20, 10 * 60_000), async (req, res) => {
+  r.post('/link', rateLimit('link-ip', 20 * K, 10 * 60_000), async (req, res) => {
     const { token } = parse(z.object({ token: z.string().min(10).max(200) }), req.body);
     const row = await db.one<any>(`update auth_codes set consumed_at = now() where link_hash = $1 and consumed_at is null and expires_at > now() returning email`, [hmac(token)]);
     if (!row) throw new HttpError(401, 'This link has expired or was already used.');
     await finish(req, res, row.email.toLowerCase());
   });
 
-  r.post('/google', rateLimit('google-ip', 20, 10 * 60_000), async (req, res) => {
+  r.post('/google', rateLimit('google-ip', 20 * K, 10 * 60_000), async (req, res) => {
     if (!config.googleClientId) throw new HttpError(503, 'Google sign-in is not configured.');
     const { credential } = parse(z.object({ credential: z.string().min(20).max(4000) }), req.body);
     const r2 = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(credential)}`);

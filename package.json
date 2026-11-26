@@ -12,7 +12,8 @@
     "typecheck": "tsc -b --noEmit",
     "test": "vitest run",
     "glyphs": "node scripts/build-glyphs.mjs",
-    "setup": "node scripts/setup.mjs"
+    "setup": "node scripts/setup.mjs",
+    "paystack:check": "node --env-file-if-exists=.env scripts/paystack-check.mjs"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.0",

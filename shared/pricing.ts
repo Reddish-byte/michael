@@ -20,6 +20,9 @@ export type PricingRules = {
   hours_per_day: number;
 };
 
+/** The standard commencement deposit. Locked: not editable through rules or quotation edits. */
+export const STANDARD_DEPOSIT_PCT = 70;
+
 export const DEFAULT_RULES: PricingRules = {
   deposit_pct: 70,
   included_pages: 5,
@@ -115,11 +118,11 @@ export function buildQuoteDraft(opts: {
   }
   const discount = Math.min(opts.discountKobo ?? 0, subtotal);
   const total = subtotal - discount;
-  const { deposit_kobo, balance_kobo } = splitPayment(total, rules.deposit_pct);
+  const { deposit_kobo, balance_kobo } = splitPayment(total, STANDARD_DEPOSIT_PCT);
   const rawEffort = lines.reduce((a, l) => a + l.effort_days, 0);
   const effort_days = Math.round(rawEffort * (rules.effort_multiplier[String(complexity)] ?? 1) * 10) / 10;
 
-  return { lines, subtotal_kobo: subtotal, discount_kobo: discount, total_kobo: total, deposit_pct: rules.deposit_pct, deposit_kobo, balance_kobo, effort_days, effort_hours: Math.round(effort_days * rules.hours_per_day), unpriced, assumptions };
+  return { lines, subtotal_kobo: subtotal, discount_kobo: discount, total_kobo: total, deposit_pct: STANDARD_DEPOSIT_PCT, deposit_kobo, balance_kobo, effort_days, effort_hours: Math.round(effort_days * rules.hours_per_day), unpriced, assumptions };
 }
 
 /** Recompute totals from an (admin-edited) set of lines. Used when the admin adjusts a draft. */
