@@ -227,10 +227,26 @@ describe('quotation acceptance & payment', () => {
   });
   // Webhooks use Paystack's current scheme: Paystack-Signature: t=<unix>,v1=<HMAC-SHA512(`${t}.${rawBody}`) keyed with the whsec_ secret>
   const hook = async (evt: any, secret = 'whsec' + '_test_secret_for_flow', tamper = false) => {
-    const raw = Buffer.from(JSON.stringify(evt)); const t = Math.floor(Date.now() / 1000);
-    const sig = crypto.createHmac('sha512', secret).update(Buffer.concat([Buffer.from(`${t}.`), raw])).digest('hex');
-    return fetch(base + '/api/payments/webhook', { method: 'POST', headers: { 'paystack-signature': `t=${t},v1=${tamper ? sig.replace(/.$/, '0') : sig}`, 'content-type': 'application/json' }, body: raw });
-  };
+  const raw = Buffer.from(JSON.stringify(evt));
+  const t = Math.floor(Date.now() / 1000);
+
+  const sig = crypto
+    .createHmac('sha512', secret)
+    .update(Buffer.concat([Buffer.from(`${t}.`), raw]))
+    .digest('hex');
+
+  const keyId = 'whk_testkey001';
+
+  return fetch(base + '/api/payments/webhook', {
+    method: 'POST',
+    headers: {
+      'paystack-signature': `t=${t},v1=${keyId}:${tamper ? sig.replace(/.$/, sig.endsWith('0') ? '1' : '0') : sig}`,
+      'content-type': 'application/json',
+    },
+    body: raw,
+  });
+};
+
   const waitPaid = async (ref: string) => poll(async () => ((await db.one('select status from payments where reference = $1', [ref])).status === 'paid') || null);
   it('webhook: rejects bad / missing / legacy-only signatures and stores nothing', async () => {
     const amount = (await db.one('select amount_kobo from payments where reference = $1', [paymentRef])).amount_kobo;

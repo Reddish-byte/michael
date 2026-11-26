@@ -35,7 +35,7 @@ docs/      WALKTHROUGH, DEVELOPMENT_PROGRESS (status + decisions), PROJECT_INVES
 | `SESSION_SECRET` (32+ chars), `ADMIN_EMAILS`, `APP_URL` | server refuses to boot in production without them |
 | `RESEND_API_KEY` + verified sender domain | sign-in codes/links and notifications (without it, they only land in the outbox) |
 | `DATABASE_URL` (Supabase/Neon/RDS Postgres) | production database |
-| `PAYSTACK_SECRET_KEY` + webhook URL `https://<host>/api/payments/webhook` | real payments (use `sk_test_…` first) |
+| `PAYSTACK_SECRET_KEY` + `PAYSTACK_WEBHOOK_SECRET` + webhook URL `https://<host>/api/payments/webhook` | Paystack payments and signed webhook verification (use TEST credentials first) |
 | `ANTHROPIC_API_KEY` | AI analysis layer (rules engine works without it) |
 | `GOOGLE_CLIENT_ID` | Google sign-in |
 | Persistent disk or S3-style storage for `UPLOAD_DIR` | client files are stored on local disk today |
@@ -46,3 +46,10 @@ docs/      WALKTHROUGH, DEVELOPMENT_PROGRESS (status + decisions), PROJECT_INVES
 ## Backups
 Postgres: daily `pg_dump` (or Supabase PITR) + test restores. Uploads: back up `UPLOAD_DIR` (or use bucket versioning). Audit log and
 acceptances are append-only by database trigger — never restore over them selectively.
+### Paystack webhook secret rotation
+
+`PAYSTACK_WEBHOOK_SECRET` contains the current Paystack webhook signing secret.
+
+`PAYSTACK_WEBHOOK_SECRET_PREVIOUS` is optional and should only be populated temporarily when rotating webhook secrets. During rotation, both secrets are accepted for signature verification. Remove the previous secret once the transition is complete.
+
+Never commit real Paystack credentials.

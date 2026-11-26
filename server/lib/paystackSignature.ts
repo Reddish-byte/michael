@@ -1,59 +1,192 @@
+
 import crypto from 'node:crypto';
 
+export type SigFailure =
+  | 'missing'
+  | 'malformed'
+  | 'stale'
+  | 'mismatch'
+  | 'no_secret';
+
+export type SigResult =
+  | { ok: true }
+  | { ok: false; reason: SigFailure };
+
+export type ParsedSignature = {
+  t: number;
+  v1: Array<{
+    keyId: string;
+    signature: string;
+  }>;
+};
+
 /**
- * Paystack webhook signature verification.
+ * Parses Paystack's current webhook signature header.
  *
- * CURRENT scheme ("v1"), as described by Paystack's webhook documentation:
- *   header   Paystack-Signature: t=<unix seconds>,v1=<signature>[,v1=<signature>…]
- *   signed   `${t}.${rawBody}`   (exact raw request bytes, never re-serialised JSON)
- *   algo     HMAC-SHA512, lowercase hex (128 chars), keyed with the webhook signing secret (whsec_…, prefix included)
- *   replay   reject if |now − t| exceeds the tolerance (default 300 s)
- *   rotation several v1 values may be present; the event is authentic if ANY matches
+ * Expected format:
+ * t=unix_timestamp,v1=whk_key_id:128_character_hex_signature
  *
- * ⚠ The exact way a v1 value pairs a key id with its signature could not be read from the official page when this was
- * written (the docs site refused automated fetches). Each v1 value is therefore searched for a 128-hex-char signature,
- * which is safe — the attacker would still have to produce a valid HMAC — and tolerant of key-id prefixes.
- * CONFIRM with a real sandbox test event (Admin → payments diagnostics) before relying on it operationally.
- *
- * LEGACY scheme: header `x-paystack-signature` = HMAC-SHA512(rawBody) keyed with the API SECRET KEY. Deprecated by
- * Paystack; accepted only when PAYSTACK_ACCEPT_LEGACY_SIGNATURE=true.
+ * Multiple v1 entries are supported during key rotation.
  */
-export type SigFailure = 'missing' | 'malformed' | 'stale' | 'mismatch' | 'no_secret';
-export type SigResult = { ok: true } | { ok: false; reason: SigFailure };
+export function parseSignatureHeader(
+  header: string,
+): ParsedSignature | null {
+  let t: number | null = null;
 
-export function parseSignatureHeader(header: string): { t: number; v1: string[] } | null {
-  let t: number | null = null; const v1: string[] = [];
+  const v1: ParsedSignature['v1'] = [];
+
   for (const part of header.split(',')) {
-    const i = part.indexOf('='); if (i < 0) continue;
-    const k = part.slice(0, i).trim(); const v = part.slice(i + 1).trim();
-    if (k === 't') { if (!/^\d{1,12}$/.test(v)) return null; t = Number(v); }
-    else if (k === 'v1' && v) v1.push(v);
+    const i = part.indexOf('=');
+
+    if (i < 0) continue;
+
+    const key = part.slice(0, i).trim();
+    const value = part.slice(i + 1).trim();
+
+    if (key === 't') {
+      if (t !== null || !/^\d{1,12}$/.test(value)) {
+        return null;
+      }
+
+      t = Number(value);
+      continue;
+    }
+
+    if (key === 'v1') {
+      const separator = value.indexOf(':');
+
+      if (separator < 0) return null;
+
+      const keyId = value.slice(0, separator);
+      const signature = value.slice(separator + 1);
+
+      if (
+        !/^whk_[^\s,:]+$/.test(keyId) ||
+        !/^[0-9a-f]{128}$/i.test(signature)
+      ) {
+        return null;
+      }
+
+      v1.push({
+        keyId,
+        signature: signature.toLowerCase(),
+      });
+    }
   }
-  return t !== null && v1.length ? { t, v1 } : null;
+
+  if (t === null || v1.length === 0) {
+    return null;
+  }
+
+  return { t, v1 };
 }
 
-export const computeV1 = (secret: string, t: number | string, raw: Buffer) =>
-  crypto.createHmac('sha512', secret).update(Buffer.concat([Buffer.from(`${t}.`), raw])).digest('hex');
+/**
+ * Calculates the current Paystack HMAC-SHA512 signature.
+ * The timestamp and exact raw request bytes are signed together.
+ */
+export const computeV1 = (
+  secret: string,
+  t: number | string,
+  raw: Buffer,
+) =>
+  crypto
+    .createHmac('sha512', secret)
+    .update(Buffer.concat([Buffer.from(`${t}.`), raw]))
+    .digest('hex');
 
-/** Constant-time compare of every candidate (no early exit) so timing doesn't reveal which one matched. */
+/**
+ * Constant-time comparison of every candidate.
+ */
 function anyEqual(expected: string, candidates: string[]): boolean {
-  const e = Buffer.from(expected); let ok = false;
-  for (const c of candidates) { const b = Buffer.from(c); const same = b.length === e.length && crypto.timingSafeEqual(b, e); ok = ok || same; }
-  return ok;
+  const expectedBuffer = Buffer.from(expected, 'hex');
+
+  let matched = false;
+
+  for (const candidate of candidates) {
+    const candidateBuffer = Buffer.from(candidate, 'hex');
+
+    const same =
+      candidateBuffer.length === expectedBuffer.length &&
+      crypto.timingSafeEqual(expectedBuffer, candidateBuffer);
+
+    matched = matched || same;
+  }
+
+  return matched;
 }
 
-export function verifyPaystackV1(raw: Buffer, header: string | undefined, secret: string, opts: { toleranceSeconds: number; nowMs?: number }): SigResult {
-  if (!secret) return { ok: false, reason: 'no_secret' };
-  if (!header) return { ok: false, reason: 'missing' };
-  const parsed = parseSignatureHeader(header); if (!parsed) return { ok: false, reason: 'malformed' };
+/**
+ * Supports one or multiple webhook secrets.
+ * Multiple secrets allow safe verification during Paystack key rotation.
+ */
+export function verifyPaystackV1(
+  raw: Buffer,
+  header: string | undefined,
+  secrets: string | readonly string[],
+  opts: {
+    toleranceSeconds: number;
+    nowMs?: number;
+  },
+): SigResult {
+  const secretList = (
+    Array.isArray(secrets) ? secrets : [secrets]
+  ).filter((secret) => typeof secret === 'string' && secret.length > 0);
+
+  if (secretList.length === 0) {
+    return { ok: false, reason: 'no_secret' };
+  }
+
+  if (!header) {
+    return { ok: false, reason: 'missing' };
+  }
+
+  const parsed = parseSignatureHeader(header);
+
+  if (!parsed) {
+    return { ok: false, reason: 'malformed' };
+  }
+
   const nowS = Math.floor((opts.nowMs ?? Date.now()) / 1000);
-  if (Math.abs(nowS - parsed.t) > opts.toleranceSeconds) return { ok: false, reason: 'stale' };
-  const candidates = parsed.v1.flatMap((v) => v.toLowerCase().match(/[0-9a-f]{128}/g) ?? []);
-  if (!candidates.length) return { ok: false, reason: 'malformed' };
-  return anyEqual(computeV1(secret, parsed.t, raw), candidates) ? { ok: true } : { ok: false, reason: 'mismatch' };
+
+  if (Math.abs(nowS - parsed.t) > opts.toleranceSeconds) {
+    return { ok: false, reason: 'stale' };
+  }
+
+  let matched = false;
+
+  for (const entry of parsed.v1) {
+    for (const secret of secretList) {
+      const expected = computeV1(secret, parsed.t, raw);
+
+      if (anyEqual(expected, [entry.signature])) {
+        matched = true;
+      }
+    }
+  }
+
+  return matched
+    ? { ok: true }
+    : { ok: false, reason: 'mismatch' };
 }
 
-export function verifyLegacyPaystackSignature(raw: Buffer, signature: string | undefined, secretKey: string): boolean {
-  if (!secretKey || !signature) return false;
-  return anyEqual(crypto.createHmac('sha512', secretKey).update(raw).digest('hex'), [signature.toLowerCase()]);
+/**
+ * Deprecated Paystack legacy signature scheme.
+ * Uses the API secret key and signs only the raw body.
+ */
+export function verifyLegacyPaystackSignature(
+  raw: Buffer,
+  signature: string | undefined,
+  secretKey: string,
+): boolean {
+  if (!secretKey || !signature || !/^[0-9a-f]{128}$/i.test(signature)) {
+    return false;
+  }
+
+  const expected = crypto
+    .createHmac('sha512', secretKey)
+    .update(raw)
+    .digest('hex');
+
+  return anyEqual(expected, [signature.toLowerCase()]);
 }

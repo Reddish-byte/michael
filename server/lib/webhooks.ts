@@ -27,7 +27,14 @@ export async function acceptWebhook(db: Db, raw: Buffer, headers: Record<string,
   let scheme: 'v1' | 'legacy';
   if (typeof v1 === 'string' && v1) {
     if (!config.paystackWebhookSecret) { noteRejection('no_secret', headers); return { status: 503, body: { error: 'Webhook signing secret is not configured' } }; }
-    const r = verifyPaystackV1(raw, v1, config.paystackWebhookSecret, { toleranceSeconds: config.webhookToleranceSeconds });
+    const webhookSecrets = [
+      config.paystackWebhookSecret,
+      config.paystackPreviousWebhookSecret,
+    ];
+
+    const r = verifyPaystackV1(raw, v1, webhookSecrets, {
+      toleranceSeconds: config.webhookToleranceSeconds,
+    });
     if (!r.ok) { noteRejection((r as { reason: SigFailure }).reason, headers); return { status: 401, body: { error: 'Invalid signature' } }; }
     scheme = 'v1';
   } else if (typeof legacy === 'string' && legacy) {

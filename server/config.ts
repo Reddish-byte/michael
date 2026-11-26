@@ -20,6 +20,9 @@ export const config = {
   // Payment settings are getters so they are read at use time (tests and operators can change the environment safely).
   get paystackSecret() { return process.env.PAYSTACK_SECRET_KEY ?? ''; },
   get paystackWebhookSecret() { return process.env.PAYSTACK_WEBHOOK_SECRET ?? ''; },
+  get paystackPreviousWebhookSecret() {
+    return process.env.PAYSTACK_WEBHOOK_SECRET_PREVIOUS ?? '';
+  },
   get paymentMode() { return (process.env.PAYMENT_MODE ?? 'paystack') as 'paystack' | 'mock'; },
   /** Legacy x-paystack-signature support. OFF unless explicitly enabled; never a silent fallback. */
   get acceptLegacySignature() { return process.env.PAYSTACK_ACCEPT_LEGACY_SIGNATURE === 'true'; },

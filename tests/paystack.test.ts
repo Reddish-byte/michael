@@ -102,8 +102,18 @@ async function prepare(tag?: string) {
 const pay = (a: ReturnType<typeof agent>, qid: string, kind = 'deposit') => a('POST', `/api/quotations/${qid}/pay`, { kind });
 const row = (ref: string) => db.one('select * from payments where reference = $1', [ref]);
 const mkHeader = (raw: Buffer, o: { secret?: string; tOffset?: number; extra?: string[]; tamper?: boolean } = {}) => {
-  const t = Math.floor(Date.now() / 1000) + (o.tOffset ?? 0); let sig = computeV1(o.secret ?? WH, t, raw); if (o.tamper) sig = sig.replace(/.$/, sig.endsWith('0') ? '1' : '0');
-  return `t=${t},${[...(o.extra ?? []), sig].map((s) => `v1=${s}`).join(',')}`;
+  const t = Math.floor(Date.now() / 1000) + (o.tOffset ?? 0);
+  let sig = computeV1(o.secret ?? WH, t, raw);
+
+  if (o.tamper) {
+    sig = sig.replace(/.$/, sig.endsWith('0') ? '1' : '0');
+  }
+
+  const keyId = 'whk_testkey001';
+
+  return `t=${t},${[...(o.extra ?? []), sig]
+    .map((s) => `v1=${keyId}:${s}`)
+    .join(',')}`;
 };
 async function sendWebhook(evt: any, o: Parameters<typeof mkHeader>[1] = {}, raw?: Buffer) {
   const body = raw ?? Buffer.from(JSON.stringify(evt));
@@ -145,15 +155,91 @@ describe('Paystack-Signature verification', () => {
     expect(verifyPaystackV1(raw, hdr({ tOffset: 301 }), WH, opts)).toMatchObject({ ok: false, reason: 'stale' });
     expect(verifyPaystackV1(raw, hdr({ tOffset: -301 }), WH, { toleranceSeconds: 600 }).ok).toBe(true); // tolerance is configurable
   });
-  it('supports several v1 signatures (secret rotation) in any position, and key-id prefixed values', () => {
+  it('supports multiple v1 signatures with valid key IDs', () => {
     const bogus = 'a'.repeat(128);
-    expect(verifyPaystackV1(raw, hdr({ extra: [bogus] }), WH, opts).ok).toBe(true); // bogus first, valid last
-    const t = Math.floor(Date.now() / 1000); const good = computeV1(WH, t, raw);
-    expect(verifyPaystackV1(raw, `t=${t},v1=${good},v1=${bogus}`, WH, opts).ok).toBe(true); // valid first
-    expect(verifyPaystackV1(raw, `t=${t},v1=whk_abc123:${good}`, WH, opts).ok).toBe(true);
-    expect(verifyPaystackV1(raw, `t=${t},v1=whk_abc123.${good}`, WH, opts).ok).toBe(true);
-    expect(verifyPaystackV1(raw, `t=${t},v1=${bogus},v1=${'b'.repeat(128)}`, WH, opts).ok).toBe(false); // none valid
-    expect(parseSignatureHeader(`t=${t},v1=x,v1=y`)?.v1).toEqual(['x', 'y']);
+    const t = Math.floor(Date.now() / 1000);
+    const good = computeV1(WH, t, raw);
+
+    // The valid signature can appear after an invalid signature.
+    expect(
+      verifyPaystackV1(
+        raw,
+        `t=${t},v1=whk_oldkey001:${bogus},v1=whk_testkey001:${good}`,
+        WH,
+        opts,
+      ).ok,
+    ).toBe(true);
+
+    // The valid signature can also appear first.
+    expect(
+      verifyPaystackV1(
+        raw,
+        `t=${t},v1=whk_testkey001:${good},v1=whk_oldkey001:${bogus}`,
+        WH,
+        opts,
+      ).ok,
+    ).toBe(true);
+
+    // Bare signatures and incorrect separators must be rejected.
+    expect(
+      verifyPaystackV1(raw, `t=${t},v1=${good}`, WH, opts).ok,
+    ).toBe(false);
+
+    expect(
+      verifyPaystackV1(raw, `t=${t},v1=whk_testkey001.${good}`, WH, opts).ok,
+    ).toBe(false);
+
+    // Two invalid signatures must not pass.
+    expect(
+      verifyPaystackV1(
+        raw,
+        `t=${t},v1=whk_oldkey001:${bogus},v1=whk_otherkey002:${'b'.repeat(128)}`,
+        WH,
+        opts,
+      ).ok,
+    ).toBe(false);
+
+    // Duplicate timestamps are malformed.
+    expect(
+      parseSignatureHeader(`t=${t},t=${t},v1=whk_testkey001:${good}`),
+    ).toBeNull();
+
+    // The parser should return structured key ID/signature pairs.
+    expect(
+      parseSignatureHeader(`t=${t},v1=whk_testkey001:${good}`)?.v1,
+    ).toEqual([
+      {
+        keyId: 'whk_testkey001',
+        signature: good,
+      },
+    ]);
+  });
+
+  it('verifies signatures against current and previous webhook secrets', () => {
+    const previousSecret = 'whsec_previous_test_secret';
+    const t = Math.floor(Date.now() / 1000);
+
+    const currentSignature = computeV1(WH, t, raw);
+    const previousSignature = computeV1(previousSecret, t, raw);
+
+    const header =
+      `t=${t},` +
+      `v1=whk_currentkey001:${currentSignature},` +
+      `v1=whk_previouskey001:${previousSignature}`;
+
+    // Either configured secret can validate a matching signature.
+    expect(
+      verifyPaystackV1(raw, header, [WH, previousSecret], opts).ok,
+    ).toBe(true);
+
+    expect(
+      verifyPaystackV1(raw, header, [previousSecret], opts).ok,
+    ).toBe(true);
+
+    // An unrelated secret must not validate either signature.
+    expect(
+      verifyPaystackV1(raw, header, ['whsec_unrelated_secret'], opts).ok,
+    ).toBe(false);
   });
   it('legacy HMAC (secret key, no timestamp) verifies independently of v1', () => {
     const sig = crypto.createHmac('sha512', SK).update(raw).digest('hex');
