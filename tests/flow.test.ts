@@ -12,7 +12,7 @@ process.env.PAYSTACK_WEBHOOK_SECRET = 'whsec' + '_test_secret_for_flow';
 delete process.env.RESEND_API_KEY;
 process.env.DEV_REVEAL = 'true';
 process.env.UPLOAD_DIR = path.join(os.tmpdir(), 'creston-test-uploads-' + process.pid);
-process.env.ANTHROPIC_API_KEY = '';
+process.env.GEMINI_API_KEY = ''; // no AI provider in this suite: the rules-based assessment is used, and nothing leaves the machine
 
 let base = ''; let server: any; let db: any;
 
@@ -305,8 +305,11 @@ describe('project portal', () => {
     const f = new FormData(); f.append('file', new Blob([Buffer.from('plain text brief')]), 'brief.txt'); f.append('kind', 'message');
     expect((await A('POST', `/api/projects/${projectId}/assets`, f)).status).toBe(201);
     expect((await A('POST', `/api/projects/${projectId}/revisions`, { description: 'Please add WhatsApp integration and 2 new pages for the brand story' })).status).toBe(201);
-    const rv = (await ADMIN('GET', `/api/projects/${projectId}`)).json.revisions[0];
-    expect(rv.classification).toBe('scope_change'); expect(rv.analysis.new_features.some((x: any) => x.key === 'int_whatsapp')).toBe(true);
+    const rv = (await A('GET', `/api/projects/${projectId}`)).json.revisions[0];
+    expect(rv.classification).toBe('scope_change'); expect(rv.analysis.new_features.some((x: any) => /whatsapp/i.test(x.label))).toBe(true); // the customer sees what THEY asked for, by name…
+    expect(rv.analysis.new_features.every((x: any) => Object.keys(x).join() === 'label')).toBe(true); // …and nothing internal (no catalogue key, price or effort)
+    const adminView = (await ADMIN('GET', `/api/projects/${projectId}`)).json.revisions[0]; // administrators keep the full analysis they legitimately need
+    expect(adminView.analysis.new_features.some((x: any) => x.key === 'int_whatsapp')).toBe(true); expect(typeof adminView.analysis.estimated_additional_kobo).toBe('number'); expect(adminView.analysis.method).toBe('keyword-rules');
     expect((await A('POST', `/api/projects/revisions/${rv.id}/change-quote`)).status).toBe(403);
     const cq = await ADMIN('POST', `/api/projects/revisions/${rv.id}/change-quote`); expect(cq.status).toBe(201);
     const w = (await ADMIN('GET', `/api/admin/enquiries/${enquiryId}`)).json;
@@ -350,5 +353,20 @@ describe('business intelligence', () => {
   it('catalogue is admin-editable and pricing is read from it', async () => {
     expect((await ADMIN('PUT', '/api/admin/catalogue/feat.int_whatsapp', { label: 'WhatsApp integration', kind: 'integration', unit_price_kobo: 12_345_00, unit: 'each', effort_days: 2, active: true })).status).toBe(200);
     expect((await ADMIN('GET', '/api/admin/catalogue')).json.items.find((i: any) => i.code === 'feat.int_whatsapp').unit_price_kobo).toBe(1234500);
+  });
+});
+
+// ═════════════════════════════ notifications across the whole lifecycle (queued in the outbox; no provider in this suite, so none is "delivered")
+describe('email notifications across the lifecycle', () => {
+  it('queues the right emails for each event — administrators are emailed even though ADMIN_EMAILS was configured, not just account holders', async () => {
+    const out: any[] = await db.query(`select to_email, subject, kind, status, delivered from outbox where kind <> 'auth' order by id`);
+    const has = (kind: string, re: RegExp, to?: string) => out.some((m) => m.kind === kind && re.test(m.subject) && (!to || m.to_email === to));
+    expect(has('admin', /^\[Creston\] New enquiry CRS-/, 'admin@test.dev')).toBe(true);        // new client enquiry
+    expect(has('admin', /^\[Creston\] Quotation accepted/, 'admin@test.dev')).toBe(true);      // quotation accepted
+    expect(has('admin', /^\[Creston\] Deposit received/, 'admin@test.dev')).toBe(true);        // payment confirmed
+    expect(has('client', /^Your quotation CRS-/)).toBe(true);                                  // quotation issued → client
+    expect(has('client', /^Payment received/)).toBe(true);                                     // deposit receipt → client
+    expect(has('client', /^Welcome to Creston$/)).toBe(true);                                  // account created
+    expect(out.every((m) => m.delivered === false && m.status === 'queued')).toBe(true);       // queued is never reported as delivered
   });
 });

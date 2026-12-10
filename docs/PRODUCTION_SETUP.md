@@ -1,6 +1,6 @@
 # Production setup — storage, email and administrators
 
-> Hosting: the whole application runs as **one Render web service** (site + API + workers). The exact dashboard configuration, build/start commands, environment variables, backups and rollback limits are in **`docs/RENDER_DEPLOYMENT.md`**. This page covers the third-party services.
+> Hosting: the whole application runs as **one Node.js application** (site + API + workers). The intended host is **Truehost** — setup, the questions to confirm with Truehost, and cPanel limits are in **`docs/TRUEHOST_DEPLOYMENT.md`**. `docs/RENDER_DEPLOYMENT.md` remains as an alternative. This page covers the third-party services.
 
 Everything here is configuration **you** do in each provider's dashboard. Secrets go straight into your hosting provider's environment
 settings — never into chat, Git, or `.env.example`. A production server **refuses to start** until the required settings below are present.

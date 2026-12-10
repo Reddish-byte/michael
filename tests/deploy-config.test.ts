@@ -49,3 +49,55 @@ describe('Render deployment configuration (Option B: one web service)', () => {
     expect(idx).toMatch(/if \(config\.storageDriver !== 'r2'\) console\.warn/); // the local-disk warning only appears when local disk is actually in use
   });
 });
+
+describe('local development configuration (fresh checkout)', () => {
+  it('`npm run dev` loads the committed .env.development BEFORE the personal .env, so a fresh checkout starts in development mode', () => {
+    expect(pkg.scripts['dev:server']).toBe('tsx watch --env-file=.env.development --env-file-if-exists=.env server/index.ts');
+    expect(fs.existsSync(path.join(ROOT, '.env.development'))).toBe(true);
+    expect(read('.gitignore')).not.toMatch(/^\.env\.development$|^\.env\.\*$/m); // it must stay tracked
+  });
+  it('.env.development holds only the two non-secret development switches', () => {
+    const vars = read('.env.development').split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+    expect(vars.sort()).toEqual(['DEV_REVEAL=true', 'NODE_ENV=development']);
+  });
+  it('production never reads it: `npm start` loads only .env, and production refuses DEV_REVEAL', () => {
+    expect(pkg.scripts.start).not.toContain('.env.development');
+    expect(read('server/config.ts')).toContain('DEV_REVEAL must not be set in production');
+  });
+});
+
+describe('source file encoding', () => {
+  it('text sources are clean UTF-8: no byte-order mark and no mis-decoded (mojibake) characters', () => {
+    const exts = /\.(ts|tsx|mjs|cjs|js|json|md|sql|css|html)$/;
+    const skip = new Set(['node_modules', 'dist', 'data', '.git']);
+    const bad: string[] = [];
+    const walk = (dir: string) => {
+      for (const e of fs.readdirSync(path.join(ROOT, dir), { withFileTypes: true })) {
+        const rel = path.join(dir, e.name);
+        if (e.isDirectory()) { if (!skip.has(e.name)) walk(rel); continue; }
+        if (!exts.test(e.name) || rel === 'package-lock.json') continue;
+        const buf = fs.readFileSync(path.join(ROOT, rel));
+        const text = buf.toString('utf8');
+        if (buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) bad.push(`${rel}: byte-order mark`);
+        if (/\u00e2\u20ac|\u00e2\u2020|\u00c3[\u0080-\u00bf]/.test(text)) bad.push(`${rel}: mis-decoded characters`);
+      }
+    };
+    walk('.');
+    expect(bad).toEqual([]);
+  });
+});
+
+describe('Truehost deployment guide', () => {
+  it('documents the cPanel startup file, the VPS start command, the health check and the launch decisions', () => {
+    const doc = read('docs/TRUEHOST_DEPLOYMENT.md');
+    expect(doc).toContain('**`app.cjs`**'); expect(doc).toContain('--import tsx server/index.ts'); expect(doc).toContain('/api/health');
+    expect(doc).toContain('AI_ENABLED=false'); expect(doc).toMatch(/Do \*\*not\*\* set `ALLOW_LIVE_PAYMENTS`/); expect(doc).toContain('sk_test_');
+    expect(fs.existsSync(path.join(ROOT, 'app.cjs'))).toBe(true);
+  });
+  it('names every required production variable and contains no real-looking secrets', () => {
+    const doc = read('docs/TRUEHOST_DEPLOYMENT.md');
+    for (const v of ['NODE_ENV', 'SESSION_SECRET', 'APP_URL', 'DATABASE_URL', 'ADMIN_EMAILS', 'RESEND_API_KEY', 'MAIL_FROM', 'STORAGE_DRIVER', 'R2_ACCOUNT_ID',
+      'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'R2_BUCKET', 'PAYSTACK_SECRET_KEY', 'PAYSTACK_WEBHOOK_SECRET']) expect(doc, v).toContain('`' + v);
+    expect(doc).not.toMatch(/sk_(live|test)_[A-Za-z0-9]{12,}|whsec_[A-Za-z0-9]{12,}|re_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}/);
+  });
+});
