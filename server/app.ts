@@ -14,7 +14,9 @@ import { acceptWebhook } from './lib/webhooks';
 export function createApp(db: Db) {
   const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', 1);
+  // Number of reverse-proxy hops whose X-Forwarded-* headers we believe (TRUST_PROXY_HOPS, default 1 = one platform load balancer).
+  // Used for the client IP (rate limits, audit). Origin/CSRF checks never read forwarded headers in production.
+  app.set('trust proxy', config.trustProxyHops);
   app.use(securityHeaders);
 
   // Payment webhook: raw body is required to verify the provider signature, so it is mounted before express.json().
@@ -30,7 +32,10 @@ export function createApp(db: Db) {
   app.use(csrfGuard);
   app.use(sessionMiddleware(db));
 
-  app.get('/api/health', (_req, res) => res.json({ ok: true, db: db.kind }));
+  // Health = the process is up AND the database answers. A generic 503 (no detail) lets a host's health check restart/redirect safely.
+  app.get('/api/health', async (_req, res) => {
+    try { await db.one('select 1 as ok'); res.json({ ok: true, db: db.kind }); } catch { res.status(503).json({ ok: false }); }
+  });
   app.use('/api/auth', authRoutes(db));
   app.use('/api/me', meRoutes(db));
   app.use('/api/admin', adminRoutes(db));

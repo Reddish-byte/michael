@@ -4,8 +4,8 @@ import type { Db } from '../lib/db';
 import { audit, notify, notifyAdmins } from '../lib/audit';
 import { HttpError, ownedProject, parse, uuidParam } from '../lib/http';
 import { rateLimit, requireAdmin, requireAuth } from '../lib/security';
-import { upload, storeAsset } from './client';
-import { analyseScopeChange } from '../lib/scope';
+import { storeAsset, rejectOversizedUpload, boundedUpload } from './client';
+import { analyseScopeChange, customerRevision, customerRevisionAnalysis } from '../lib/scope';
 import { loadCatalogue } from '../lib/quote';
 import { totalsFromLines } from '../../shared/pricing';
 
@@ -44,7 +44,7 @@ export function projectRoutes(db: Db) {
     const total = quotes.reduce((a, q) => a + q.total_kobo, 0);
     const paid = payments.filter((x: any) => x.status === 'paid').reduce((a: number, x: any) => a + x.amount_kobo, 0);
     const { estimated_effort_days, actual_effort_days, ...pub } = p;
-    res.json({ project: admin ? p : pub, enquiry: enq, client, milestones, quotations: quotes, payments, assets, revisions, agreements, money: { total_kobo: total, paid_kobo: paid, balance_kobo: Math.max(0, total - paid) } });
+    res.json({ project: admin ? p : pub, enquiry: enq, client, milestones, quotations: quotes, payments, assets, revisions: admin ? revisions : revisions.map(customerRevision), agreements, money: { total_kobo: total, paid_kobo: paid, balance_kobo: Math.max(0, total - paid) } });
   });
 
   r.post('/:id/welcome-seen', async (req, res) => {
@@ -67,17 +67,17 @@ export function projectRoutes(db: Db) {
       if (!a || a.user_id !== req.user!.id || a.project_id !== p.id) throw new HttpError(400, 'Invalid attachment');
     }
     const m = await db.one<any>('insert into messages (project_id, sender_id, body, attachment_id) values ($1,$2,$3,$4) returning id, body, created_at', [p.id, req.user!.id, b.body, b.attachment_id ?? null]);
-    if (req.user!.role === 'admin') await notify(db, p.user_id, 'message', `New message on ${p.ref}`, b.body.slice(0, 120), `/app/projects/${p.id}`);
+    if (req.user!.role === 'admin') await notify(db, p.user_id, 'message', `New message on ${p.ref}`, b.body.slice(0, 120), `/app/projects/${p.id}`, { email: true, dedupeKey: `msg:${p.user_id}:${p.id}:${new Date().toISOString().slice(0, 13)}` }); // at most one email per project per hour
     else await notifyAdmins(db, 'message', `New message on ${p.ref}`, b.body.slice(0, 120), `/admin/projects/${p.id}`);
     res.status(201).json(m);
   });
 
   // ── Assets (client uploads, admin deliverables)
-  r.post('/:id/assets', rateLimit('upload', 60, 3_600_000, (q) => q.user!.id), upload.single('file'), async (req, res) => {
+  r.post('/:id/assets', rateLimit('upload', 60, 3_600_000, (q) => q.user!.id), rejectOversizedUpload, boundedUpload('file'), async (req, res) => {
     const p = await ownedProject(db, req.params.id, req.user!);
     const kind = req.user!.role === 'admin' && req.body.kind === 'deliverable' ? 'deliverable' : req.body.kind === 'message' ? 'message' : 'client';
     const a = await storeAsset(db, req.user!.id, req.file, { projectId: p.id, enquiryId: p.enquiry_id, kind, category: String(req.body.category ?? ''), description: String(req.body.description ?? '') });
-    if (kind === 'deliverable') await notify(db, p.user_id, 'deliverable', `New deliverable on ${p.ref}`, a.original_name, `/app/projects/${p.id}`);
+    if (kind === 'deliverable') await notify(db, p.user_id, 'deliverable', `New deliverable on ${p.ref}`, a.original_name, `/app/projects/${p.id}`, { email: true });
     await audit(db, req.user, 'asset.upload', 'project', p.id, { asset: a.id, kind });
     res.status(201).json(a);
   });
@@ -93,7 +93,8 @@ export function projectRoutes(db: Db) {
     const rv = await db.one<any>('insert into revision_requests (project_id, user_id, description, classification, analysis, attachment_id) values ($1,$2,$3,$4,$5::jsonb,$6) returning id, classification, analysis',
       [p.id, req.user!.id, b.description, analysis.classification, JSON.stringify(analysis), b.attachment_id ?? null]);
     await notifyAdmins(db, 'revision', `Revision request on ${p.ref}`, `${analysis.classification.replace('_', ' ')}`, `/admin/projects/${p.id}`);
-    res.status(201).json(rv);
+    // The creator is the customer: they get the same allow-listed view as everywhere else, never the internal analysis.
+    res.status(201).json({ id: rv.id, classification: rv.classification, analysis: customerRevisionAnalysis(rv.analysis) });
   });
 
   // ── Admin-only project control
@@ -117,7 +118,7 @@ export function projectRoutes(db: Db) {
     await db.query(`update milestones set status = coalesce($2,status), progress_note = coalesce($3,progress_note), due_date = case when $4::boolean then $5::date else due_date end, title = coalesce($6,title),
       completed_at = case when $2 = 'completed' then now() when $2 is not null then null else completed_at end where id = $1`, [m.id, b.status ?? null, b.progress_note ?? null, b.due_date !== undefined, b.due_date ?? null, b.title ?? null]);
     await audit(db, req.user, 'milestone.update', 'project', m.pid, { milestone: m.id, ...b });
-    if (b.status || b.progress_note) await notify(db, m.user_id, 'milestone', `Progress on ${m.ref}`, `${m.title}${b.status ? ` — ${b.status.replace('_', ' ')}` : ''}`, `/app/projects/${m.pid}`);
+    if (b.status || b.progress_note) await notify(db, m.user_id, 'milestone', `Progress on ${m.ref}`, `${m.title}${b.status ? ` — ${b.status.replace('_', ' ')}` : ''}`, `/app/projects/${m.pid}`, { email: true });
     res.json({ ok: true });
   });
   admin.patch('/revisions/:rid', async (req, res) => {
@@ -126,7 +127,7 @@ export function projectRoutes(db: Db) {
     if (!rv) throw new HttpError(404, 'Not found');
     await db.query('update revision_requests set status = coalesce($2,status), classification = coalesce($3,classification) where id = $1', [rv.id, b.status ?? null, b.classification ?? null]);
     await audit(db, req.user, 'revision.update', 'project', rv.pid, { revision: rv.id, ...b });
-    if (b.status) await notify(db, rv.user_id, 'revision', `Revision request ${b.status}`, rv.ref, `/app/projects/${rv.pid}`);
+    if (b.status) await notify(db, rv.user_id, 'revision', `Revision request ${b.status}`, rv.ref, `/app/projects/${rv.pid}`, { email: true });
     res.json({ ok: true });
   });
   /** Turns the detected scope change into a DRAFT change quotation. The admin still prices, approves and issues it. */

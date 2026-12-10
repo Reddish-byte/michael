@@ -1,6 +1,9 @@
-import { z } from 'zod';
+import { createHash } from 'node:crypto';
+import { z, ZodError } from 'zod';
 import { config } from '../config';
 import { DIMENSIONS } from '../../shared/analysis';
+import { AiProviderError, geminiComplete, estimateTokens } from './gemini';
+import { usageHooks, type UsageContext } from './aiUsage';
 
 const str = (n: number) => z.string().max(n);
 const list = (n = 12, len = 300) => z.array(str(len)).max(n).default([]);
@@ -63,26 +66,31 @@ export function parseAiOutput(text: string): AiAssessment {
 /** Escape so client text can never close the data envelope. */
 export const fence = (v: unknown) => JSON.stringify(v).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
 
-export async function callModel(payload: unknown, fetchImpl: typeof fetch = fetch): Promise<AiAssessment> {
-  const body = {
-    model: config.aiModel,
-    max_tokens: 6000,
-    system: SYSTEM_PROMPT,
-    messages: [{ role: 'user', content: `<client_data>${fence(payload)}</client_data>\nReturn the JSON assessment.` }],
-  };
-  let lastErr: unknown;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const r = await fetchImpl('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        headers: { 'x-api-key': config.anthropicKey, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      if (!r.ok) throw new Error(`Anthropic API ${r.status}`);
-      const j: any = await r.json();
-      const text = (j.content ?? []).filter((c: any) => c.type === 'text').map((c: any) => c.text).join('');
-      return parseAiOutput(text);
-    } catch (e) { lastErr = e; }
-  }
-  throw lastErr;
+/** Fingerprint of the system prompt in force (changes automatically whenever the prompt text changes). Stored in the usage ledger. */
+export const PROMPT_VERSION = 'assessment-' + createHash('sha256').update(SYSTEM_PROMPT).digest('hex').slice(0, 8);
+export const MAX_OUTPUT_TOKENS = 6000;
+
+/**
+ * Ask the model for an assessment. Interface preserved: `callModel(payload, fetchImpl?)` still works exactly as before (no accounting).
+ * Pass a `ctx` to charge the call to the usage ledger and enforce the daily budget / per-user limits; every production caller does.
+ *
+ * Transport, retries, error classification and token usage are handled by the central client (server/lib/gemini.ts). Output validation stays
+ * strict: invalid JSON, a schema violation, or a response cut off at the token limit is a failed attempt, never a partial success.
+ */
+export async function callModel(payload: unknown, fetchImpl: typeof fetch = fetch, ctx?: UsageContext, extra: { sleep?: (ms: number) => Promise<void> } = {}): Promise<AiAssessment> {
+  const content = `<client_data>${fence(payload)}</client_data>\nReturn the JSON assessment.`;
+  const hooks = ctx ? usageHooks(ctx, config.aiModel, PROMPT_VERSION, estimateTokens(SYSTEM_PROMPT + content) + MAX_OUTPUT_TOKENS) : {};
+  let parsed: AiAssessment | null = null;
+  await geminiComplete({
+    system: SYSTEM_PROMPT, user: content, maxTokens: MAX_OUTPUT_TOKENS, fetchImpl, sleep: extra.sleep, ...hooks,
+    validate: (r) => {
+      try { parsed = parseAiOutput(r.text); }
+      catch (e: any) {
+        // The model answered (and was billed) but the content is unusable. Retryable once: a fresh sample may be valid.
+        const schema = e instanceof ZodError;
+        throw new AiProviderError(schema ? 'invalid_schema' : 'invalid_json', schema ? 'The model output did not match the required assessment schema' : 'The model output was not valid JSON', { usage: r.usage, cached: r.cached, requestId: r.requestId, model: r.model, retryable: true });
+      }
+    },
+  });
+  return parsed!;
 }

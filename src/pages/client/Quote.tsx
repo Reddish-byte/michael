@@ -31,7 +31,7 @@ function QuoteCard({ q, enquiryStatus, reload }: { q: any; enquiryStatus: string
         {!isChange && <div className="card--flat"><span className="label">Balance · {100 - q.deposit_pct}%</span><div className="strong" style={{ fontSize: 22 }}>{naira(q.balance_kobo)}</div>{paid('balance') ? <span className="tiny ok">Paid ✓</span> : <span className="tiny muted">As agreed</span>}</div>}
         <div className="card--flat"><span className="label">Timeline</span><div className="strong" style={{ fontSize: 22 }}>{q.timeline_weeks} week{q.timeline_weeks > 1 ? 's' : ''}</div><span className="tiny muted">from commencement</span></div></div>
       {q.milestones?.length > 0 && <><h3>Milestones</h3><ol className="clean">{q.milestones.map((m: any) => <li key={m.title}><b style={{ color: 'var(--text)' }}>{m.title}</b>{m.description ? ` — ${m.description}` : ''}{m.offset_weeks ? ` (week ${m.offset_weeks})` : ''}</li>)}</ol></>}
-      {q.notes && <div className="banner banner--info small" style={{ whiteSpace: 'pre-wrap' }}>{q.notes}</div>}
+      {q.client_notes && <div className="banner banner--info small" style={{ whiteSpace: 'pre-wrap' }}>{q.client_notes}</div>}
       <h3>Agreement</h3>
       {q.agreement ? <Clauses rendered={q.agreement.rendered} /> : <p className="muted small">Agreement unavailable.</p>}
       {q.status === 'issued' && (<div className="stack card--flat" style={{ border: '1px solid var(--line-2)' }}>

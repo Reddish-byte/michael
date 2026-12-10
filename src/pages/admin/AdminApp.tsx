@@ -86,8 +86,14 @@ function Analytics() {
 }
 
 function Outbox() {
-  const d = useLoad(() => api('/admin/outbox'), []); if (d.loading) return <Spinner />;
-  return (<main className="page"><h1 className="plain">Outbox</h1><p className="muted small">Every email the platform sends. Without a mail provider these are stored here instead of being delivered.</p>{d.data.map((m: any) => <Card key={m.id}><div className="row row--between"><strong className="small">{m.subject}</strong><span className={`sp ${m.delivered ? 'sp--good' : 'sp--warn'}`}>{m.delivered ? 'delivered' : 'not delivered'}</span></div><span className="tiny muted">to {m.to_email} · {fmtDateTime(m.created_at)}{m.provider_note ? ` · ${m.provider_note}` : ''}</span><p className="pre">{m.body}</p></Card>)}{d.data.length === 0 && <Empty>No emails yet.</Empty>}</main>);
+  const d = useLoad(() => api('/admin/outbox'), []); const toast = useToast(); if (d.loading) return <Spinner />;
+  const label: Record<string, string> = { sent: 'delivered', queued: 'queued — not yet delivered', sending: 'sending…', failed: 'failed' };
+  const retry = async (m: any) => {
+    // An "ambiguous" failure means the provider may already have delivered it: retrying could send the client a duplicate, so ask first.
+    if (m.ambiguous && !confirm('The email provider did not answer clearly, so this email may already have been delivered. Retrying could send a duplicate. Retry anyway?')) return;
+    try { await api(`/admin/outbox/${m.id}/retry`, { body: { acknowledge_duplicate_risk: !!m.ambiguous } }); toast('Queued for another attempt'); d.reload(); } catch (e) { toast(errMsg(e)); }
+  };
+  return (<main className="page"><h1 className="plain">Outbox</h1><p className="muted small">Every email the platform sends. “Delivered” means the mail provider accepted it; queued mail is sent in the background and retried automatically. Sign-in emails are listed without their content.</p>{d.data.map((m: any) => <Card key={m.id}><div className="row row--between"><strong className="small">{m.subject}</strong><span className={`sp ${m.status === 'sent' ? 'sp--good' : 'sp--warn'}`}>{label[m.status] ?? m.status}</span></div><span className="tiny muted">to {m.to_email} · {fmtDateTime(m.created_at)}{m.attempts ? ` · ${m.attempts} attempt${m.attempts === 1 ? '' : 's'}` : ''}{m.last_error ? ` · ${m.last_error}` : ''}</span>{m.body ? <p className="pre">{m.body}</p> : null}{m.status === 'failed' && m.kind !== 'auth' && <GlassButton size="sm" onClick={() => retry(m)}>Retry</GlassButton>}</Card>)}{d.data.length === 0 && <Empty>No emails yet.</Empty>}</main>);
 }
 
 export default function AdminApp() {

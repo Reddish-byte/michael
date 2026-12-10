@@ -7,9 +7,10 @@ import { requireAdmin } from '../lib/security';
 import { canTransition, Status, STATUS_LABEL } from '../../shared/workflow';
 import { DIMENSIONS } from '../../shared/analysis';
 import { latestAssessment, loadAnswers, runAssessment } from '../lib/assess';
+import { aiStatus, recentUsage } from '../lib/aiUsage';
 import { approveQuote, assertOriginalNotLocked, createDraftFromAssessment, issueQuote, loadCatalogue, loadRules, updateDraft } from '../lib/quote';
 import { rejectedDeliveries } from '../lib/webhooks';
-import { sendMail } from '../lib/mail';
+import { enqueueMail, retryOutbox } from '../lib/mail';
 import { buildQuoteDraft, splitPayment, STANDARD_DEPOSIT_PCT } from '../../shared/pricing';
 import { config } from '../config';
 
@@ -92,7 +93,7 @@ export function adminRoutes(db: Db) {
     }
     // Live preview of what the pricing engine would produce from the current assessment (not stored).
     const preview = assessment ? buildQuoteDraft({ category: e.category, answers, requirements: assessment.requirements, complexity: assessment.overall_complexity, catalogue, rules }) : null;
-    res.json({ enquiry: e, answers, assets, assessment, assessment_history: history, clarifications, quotations, project, payments, audit: audits, preview, rules, can_commence: await canCommence(db, id), ai_configured: !!config.anthropicKey });
+    res.json({ enquiry: e, answers, assets, assessment, assessment_history: history, clarifications, quotations, project, payments, audit: audits, preview, rules, can_commence: await canCommence(db, id), ai_configured: config.aiEnabled && !!config.geminiKey, ai_status: await aiStatus(db) });
   });
 
   r.post('/enquiries/:id/status', async (req, res) => {
@@ -116,14 +117,14 @@ export function adminRoutes(db: Db) {
         }
       }
       await audit(q, req.user, 'status.change', 'enquiry', id, { from: e.status, to: b.to, reason: b.reason });
-      await notify(q, e.user_id, 'status', `Update on ${e.ref}`, `Status: ${STATUS_LABEL[b.to]}`, e.status === 'deposit_paid' || b.to === 'in_progress' ? undefined : `/app/enquiries/${id}`);
+      await notify(q, e.user_id, 'status', `Update on ${e.ref}`, `Status: ${STATUS_LABEL[b.to]}`, e.status === 'deposit_paid' || b.to === 'in_progress' ? undefined : `/app/enquiries/${id}`, { email: true });
     });
     res.json({ ok: true });
   });
 
   r.post('/enquiries/:id/assess', async (req, res) => {
     const id = uuidParam(req.params.id);
-    res.json(await runAssessment(db, id, req.user!, { forceHeuristic: req.body?.heuristic === true }));
+    res.json(await runAssessment(db, id, req.user!, { forceHeuristic: req.body?.heuristic === true, trigger: 'admin_rerun' }));
   });
 
   r.post('/enquiries/:id/assessment/edit', async (req, res) => {
@@ -179,7 +180,7 @@ export function adminRoutes(db: Db) {
       await q.query(`update enquiries set status='awaiting_clarification', updated_at=now() where id=$1`, [id]);
       await notify(q, e.user_id, 'clarification', `A few questions about ${e.ref}`, `${approved.length} question(s) to answer.`, `/app/enquiries/${id}`);
       await audit(q, req.user, 'clarification.send', 'enquiry', id, { count: approved.length });
-      await sendMail(q, e.email, `Questions about your project ${e.ref}`, `I have ${approved.length} short question(s) to refine your quotation. Please answer them in your private portal: ${config.appUrl}/app/enquiries/${id}`);
+      await enqueueMail(q, { to: e.email, subject: `Questions about your project ${e.ref}`, body: `I have ${approved.length} short question(s) to refine your quotation. Please answer them in your private portal: ${config.appUrl}/app/enquiries/${id}`, kind: 'client' });
     });
     res.json({ sent: approved.length });
   });
@@ -199,13 +200,13 @@ export function adminRoutes(db: Db) {
   });
   r.put('/quotations/:id', async (req, res) => {
     const b = parse(z.object({
-      title: z.string().max(200).optional(), description: z.string().max(4000).optional(), notes: z.string().max(4000).nullable().optional(),
+      title: z.string().max(200).optional(), description: z.string().max(4000).optional(), notes: z.string().max(4000).nullable().optional(), client_notes: z.string().max(4000).nullable().optional(),
       scope: z.array(z.string().max(600)).max(80).optional(), deliverables: z.array(z.string().max(400)).max(60).optional(),
       milestones: z.array(z.object({ title: z.string().max(200), description: z.string().max(600).optional(), offset_weeks: z.number().int().min(1).max(104).optional() })).max(20).optional(),
       timeline_weeks: z.number().int().min(1).max(104).optional(), discount_kobo: z.number().int().min(0).optional(), deposit_pct: z.literal(STANDARD_DEPOSIT_PCT, { error: 'The standard deposit is locked at 70%' }).optional(),
       lines: z.array(z.object({ code: z.string().nullable().optional(), kind: z.string().max(30).optional(), label: z.string().min(1).max(300), qty: z.number().positive().max(10000), unit_price_kobo: z.number().int().min(0), effort_days: z.number().min(0).max(1000).optional(), origin: z.string().max(20).optional() })).max(100).optional(),
     }), req.body);
-    res.json(await updateDraft(db, uuidParam(req.params.id), { ...b, notes: b.notes ?? undefined }, req.user!));
+    res.json(await updateDraft(db, uuidParam(req.params.id), { ...b, notes: b.notes ?? undefined, client_notes: b.client_notes === undefined ? undefined : (b.client_notes ?? '') }, req.user!));
   });
   r.post('/quotations/:id/approve', async (req, res) => { await approveQuote(db, uuidParam(req.params.id), req.user!); res.json({ ok: true }); });
   r.post('/quotations/:id/issue', async (req, res) => {
@@ -213,7 +214,7 @@ export function adminRoutes(db: Db) {
     const { enquiry, quote } = await issueQuote(db, uuidParam(req.params.id), req.user!, { ackUnreviewed: ack.ack_unreviewed });
     if (quote.kind === 'original' && canTransition(enquiry.status, 'quotation_issued')) await db.query(`update enquiries set status='quotation_issued', updated_at=now() where id=$1`, [enquiry.id]);
     await notify(db, enquiry.user_id, 'quotation', `Your quotation is ready — ${enquiry.ref}`, `Version ${quote.version}`, quote.kind === 'change' ? undefined : `/app/enquiries/${enquiry.id}/quotation`);
-    await sendMail(db, enquiry.email, `Your quotation ${enquiry.ref} v${quote.version}`, `Your personalised quotation is ready. Review it and the agreement in your private portal: ${config.appUrl}/app/enquiries/${enquiry.id}/quotation`);
+    await enqueueMail(db, { to: enquiry.email, subject: `Your quotation ${enquiry.ref} v${quote.version}`, body: `Your personalised quotation is ready. Review it and the agreement in your private portal: ${config.appUrl}/app/enquiries/${enquiry.id}/quotation`, kind: 'client', dedupeKey: `quotation-issued:${quote.id}` });
     res.json({ ok: true });
   });
   r.post('/quotations/:id/new-version', async (req, res) => {
@@ -224,11 +225,11 @@ export function adminRoutes(db: Db) {
     const nv = await db.tx(async (q) => {
       const v = await q.one<{ v: number }>('select coalesce(max(version),0)+1 as v from quotations where enquiry_id = $1', [src.enquiry_id]);
       const n = await q.one<{ id: string }>(
-        `insert into quotations (enquiry_id, assessment_id, version, kind, parent_quotation_id, title, description, subtotal_kobo, discount_kobo, total_kobo, deposit_pct, deposit_kobo, balance_kobo, scope, deliverables, milestones, timeline_weeks, effort_days, notes, created_by)
+        `insert into quotations (enquiry_id, assessment_id, version, kind, parent_quotation_id, title, description, subtotal_kobo, discount_kobo, total_kobo, deposit_pct, deposit_kobo, balance_kobo, scope, deliverables, milestones, timeline_weeks, effort_days, notes, client_notes, created_by)
          select enquiry_id, assessment_id, $2, kind, id, title, description, subtotal_kobo, discount_kobo, total_kobo,
            case when kind = 'original' then 70 else deposit_pct end,
            case when kind = 'original' then floor(total_kobo * 70 / 100.0)::bigint else deposit_kobo end,
-           case when kind = 'original' then total_kobo - floor(total_kobo * 70 / 100.0)::bigint else balance_kobo end, scope, deliverables, milestones, timeline_weeks, effort_days, notes, $3 from quotations where id = $1 returning id`, [src.id, v!.v, req.user!.id]);
+           case when kind = 'original' then total_kobo - floor(total_kobo * 70 / 100.0)::bigint else balance_kobo end, scope, deliverables, milestones, timeline_weeks, effort_days, notes, client_notes, $3 from quotations where id = $1 returning id`, [src.id, v!.v, req.user!.id]);
       await q.query(`insert into quotation_line_items (quotation_id, code, kind, label, qty, unit_price_kobo, total_kobo, effort_days, origin, sort) select $2, code, kind, label, qty, unit_price_kobo, total_kobo, effort_days, origin, sort from quotation_line_items where quotation_id = $1`, [src.id, n!.id]);
       await audit(q, req.user, 'quotation.new_version', 'quotation', n!.id, { from: src.id });
       return n!.id;
@@ -270,6 +271,54 @@ export function adminRoutes(db: Db) {
     });
   });
 
+  /**
+   * Sandbox verification report. Reads ONLY what the system recorded about real payments and answers, per payment, the ten questions
+   * of docs/PAYSTACK_SANDBOX.md §5. A check is true (evidence exists), false (evidence contradicts), or null (not demonstrated yet).
+   * It cannot create or alter anything, so it cannot fabricate a pass.
+   */
+  r.get('/payments/sandbox-report', async (req, res) => {
+    const only = typeof req.query.reference === 'string' ? req.query.reference.slice(0, 80) : null;
+    const pays = await db.query<any>(`select p.*, q.total_kobo, q.deposit_pct, q.deposit_kobo as q_deposit, q.status as q_status, q.version as q_version, e.ref as enq_ref, e.status as enq_status
+      from payments p join quotations q on q.id = p.quotation_id join enquiries e on e.id = p.enquiry_id
+      where p.provider = 'paystack' ${only ? 'and p.reference = $1' : ''} order by p.created_at desc limit 10`, only ? [only] : []);
+    const out: any[] = [];
+    for (const p of pays) {
+      const [acc, ledger, hooks, paidSame, proj, mails] = await Promise.all([
+        db.one('select 1 from acceptances where quotation_id = $1', [p.quotation_id]),
+        db.query<any>('select provider_event_id, outcome, verified, amount_kobo from payment_transactions where payment_id = $1', [p.id]),
+        db.query<any>('select signature_scheme, outcome, processed_at from webhook_events where reference = $1 order by received_at', [p.reference]),
+        db.one<any>(`select count(*)::int as n from payments where quotation_id = $1 and kind = $2 and status = 'paid'`, [p.quotation_id, p.kind]),
+        db.one('select id from projects where enquiry_id = $1', [p.enquiry_id]),
+        db.query<any>(`select to_email, status, kind from outbox where dedupe_key = $1 or subject like $2`, [`pay-receipt:${p.id}`, `%${p.enq_ref}%`]),
+      ]);
+      const accepted = ledger.filter((l: any) => l.outcome === 'accepted' && l.verified);
+      const already = ledger.filter((l: any) => l.outcome === 'already_paid');
+      const host = (() => { try { return new URL(p.authorization_url ?? '').hostname; } catch { return ''; } })();
+      const expectedDeposit = Math.floor(Number(p.total_kobo) * 70 / 100);
+      const c = (id: string, label: string, pass: boolean | null, detail: string) => ({ id, label, pass, detail });
+      const checks = [
+        c('quotation_accepted', '1. The quotation was accepted (signed agreement on record)', p.q_status === 'accepted' && !!acc, `quotation v${p.q_version} is ${p.q_status}${acc ? ', acceptance recorded' : ', NO acceptance record'}`),
+        c('deposit_is_70_percent', '2. The deposit is exactly 70% of the total (integer kobo)', p.kind === 'deposit' ? p.deposit_pct === 70 && Number(p.q_deposit) === expectedDeposit && Number(p.amount_kobo) === Number(p.q_deposit) : null, `total ${p.total_kobo}, expected deposit ${expectedDeposit}, quotation deposit ${p.q_deposit}, payment ${p.amount_kobo}`),
+        c('checkout_initialised', '3. Checkout was initialised with Paystack', !!p.authorization_url && !!p.access_code && /(^|\.)paystack\.(com|co)$/.test(host), host ? `checkout host ${host}` : 'no checkout URL recorded'),
+        c('transaction_completed', '4. A sandbox transaction was completed', p.provider_status === 'success' ? true : p.status === 'pending' ? null : p.status === 'paid', `payment ${p.status}, provider status ${p.provider_status ?? 'none'}`),
+        c('server_verified', '5. The server independently verified it with Paystack (amount, currency, reference)', accepted.length ? true : p.status === 'paid' ? false : null, accepted.length ? `${accepted.length} verified ledger entry` : 'no verified settlement recorded yet'),
+        c('webhook_signature_real_event', '6. A webhook with a valid Paystack-Signature was received and accepted', hooks.length ? hooks.some((h: any) => h.signature_scheme === 'v1') : null, hooks.length ? `schemes seen: ${[...new Set(hooks.map((h: any) => h.signature_scheme))].join(', ')} (v1 = the current Paystack-Signature scheme)` : 'no webhook received for this payment yet — check the webhook URL and secret'),
+        c('linked_to_quotation', '7. The payment is tied to the correct quotation and amount', p.quotation_id ? (p.metadata?.quotation_id === p.quotation_id) && (!accepted.length || accepted.every((a: any) => Number(a.amount_kobo) === Number(p.amount_kobo))) : false, `payment → quotation v${p.q_version}; metadata ${p.metadata?.quotation_id === p.quotation_id ? 'agrees' : 'DISAGREES'}`),
+        c('no_duplicate_settlement', '8. Duplicate deliveries did not settle twice', accepted.length === 1 && paidSame.n === 1 ? (already.length >= 1 || hooks.length >= 2 ? true : null) : p.status === 'paid' ? false : null, `${accepted.length} settlement(s), ${paidSame.n} paid ${p.kind} payment(s), ${hooks.length} webhook(s), ${already.length} duplicate(s) absorbed${already.length || hooks.length >= 2 ? '' : ' — not exercised yet: re-send the event from the Paystack dashboard'}`),
+        c('state_updated', '9. Payment, quotation and project state were updated', p.status === 'paid' && !!p.paid_at && !!p.receipt_no && (p.kind !== 'deposit' || (!!proj && ['deposit_paid', 'in_progress', 'awaiting_client_feedback', 'completed'].includes(p.enq_status))), `payment ${p.status}${p.receipt_no ? `, receipt ${p.receipt_no}` : ''}, enquiry ${p.enq_status}, project ${proj ? 'created' : 'none'}`),
+        c('notifications_queued', '10. Notifications were queued (client receipt and administrator alerts)', p.status === 'paid' ? mails.some((m: any) => m.kind === 'client') && mails.some((m: any) => m.kind === 'admin') : null, `${mails.length} email(s): ${mails.map((m: any) => `${m.kind}/${m.status}`).join(', ') || 'none'}`),
+      ];
+      out.push({ reference: p.reference, kind: p.kind, status: p.status, enquiry: p.enq_ref, amount_kobo: Number(p.amount_kobo), complete: checks.every((k) => k.pass === true), checks });
+    }
+    const k = config.paystackSecret;
+    res.json({ generated_at: new Date().toISOString(), mode: config.paymentMode, key_type: !k ? 'none' : k.startsWith('sk_test_') ? 'test' : k.startsWith('sk_live_') ? 'LIVE' : 'invalid', webhook_secret_configured: !!config.paystackWebhookSecret,
+      note: 'true = evidence recorded, false = evidence contradicts, null = not demonstrated yet. Read-only: this report cannot create or change payments.', payments: out });
+  });
+
+  // ── AI controls and usage (administrators only; customers have no route to any of this)
+  r.get('/ai/status', async (_req, res) => res.json(await aiStatus(db)));
+  r.get('/ai/usage', async (req, res) => res.json({ status: await aiStatus(db), recent: await recentUsage(db, Number(req.query.limit) || 50) }));
+
   // ── Catalogue, pricing rules, agreements
   r.get('/catalogue', async (_req, res) => res.json({ items: await loadCatalogue(db), rules: await loadRules(db) }));
   r.put('/catalogue/:code', async (req, res) => {
@@ -301,7 +350,18 @@ export function adminRoutes(db: Db) {
     const entity = String(req.query.entity ?? ''), id = String(req.query.id ?? '');
     res.json(await db.query(`select id, actor_role, action, entity, entity_id, meta, created_at from audit_logs ${entity ? 'where entity = $1' + (id ? ' and entity_id = $2' : '') : ''} order by id desc limit 100`, entity ? (id ? [entity, id] : [entity]) : []));
   });
-  r.get('/outbox', async (_req, res) => res.json(await db.query('select id, to_email, subject, body, delivered, provider_note, created_at from outbox order by id desc limit 50')));
+  // Delivery log + queue. Sign-in emails carry no body (never stored). `delivered` is true ONLY when the provider accepted the message.
+  r.get('/outbox', async (_req, res) => res.json(await db.query(
+    `select id, to_email, subject, case when kind = 'auth' then null else body end as body, kind, status, delivered, attempts, retry_round, ambiguous, last_error, sent_at, next_attempt_at, created_at
+     from outbox order by id desc limit 100`)));
+  r.post('/outbox/:id/retry', async (req, res) => {
+    const id = Number(req.params.id); if (!Number.isInteger(id) || id < 1) throw new HttpError(404, 'Not found');
+    const { acknowledge_duplicate_risk } = parse(z.object({ acknowledge_duplicate_risk: z.boolean().optional() }), req.body ?? {});
+    const r = await retryOutbox(db, id, { acknowledgeDuplicateRisk: acknowledge_duplicate_risk === true });
+    if (r === 'not_retryable') throw new HttpError(409, 'Only a failed, non-sign-in email can be retried.');
+    if (r === 'needs_acknowledgement') throw new HttpError(409, 'This email may already have been delivered (the provider did not answer clearly). Retrying could send a duplicate — confirm to retry anyway.');
+    await audit(db, req.user, 'outbox.retry', 'outbox', String(id), { acknowledged_duplicate_risk: acknowledge_duplicate_risk === true }); res.json({ ok: true });
+  });
 
   r.get('/analytics', async (_req, res) => {
     const one = async (sql: string) => (await db.one<any>(sql))!;

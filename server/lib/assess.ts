@@ -4,6 +4,8 @@ import { QUESTIONS, Answers, Category } from '../../shared/questionnaire';
 import { deriveRequirements, Requirement } from '../../shared/requirements';
 import { clarificationSeeds, detectRisks, overallComplexity, scoreComplexity, Risk, ComplexityScore } from '../../shared/analysis';
 import { callModel, AiAssessment } from './ai';
+import { AiProviderError, aiUnavailableReason } from './gemini';
+import { linkAssessment, markFallback, type UsageContext, type UsageTrigger } from './aiUsage';
 import { audit } from './audit';
 import type { AuthUser } from './security';
 
@@ -58,7 +60,10 @@ export function heuristicAssessment(category: Category, reqs: Requirement[], sco
   };
 }
 
-export async function runAssessment(db: Db, enquiryId: string, actor: AuthUser | null, opts: { fetchImpl?: typeof fetch; forceHeuristic?: boolean } = {}) {
+/** What happened to the AI half of an assessment. Always recorded in the assessment note and returned to administrators; never shown to customers. */
+export type AiOutcome = { status: 'used' | 'rules_requested' | 'disabled' | 'no_key' | 'budget_exhausted' | 'user_limit' | 'failed'; errorClass?: string };
+
+export async function runAssessment(db: Db, enquiryId: string, actor: AuthUser | null, opts: { fetchImpl?: typeof fetch; forceHeuristic?: boolean; trigger?: UsageTrigger; sleep?: (ms: number) => Promise<void> } = {}) {
   const enq = await db.one<any>('select * from enquiries where id = $1', [enquiryId]);
   if (!enq) throw new Error('Enquiry not found');
   const answers = await loadAnswers(db, enquiryId);
@@ -68,17 +73,35 @@ export async function runAssessment(db: Db, enquiryId: string, actor: AuthUser |
   const assets = await db.query<any>('select category, original_name, description from uploaded_assets where enquiry_id = $1', [enquiryId]);
 
   let ai: AiAssessment | null = null; let source: 'ai' | 'heuristic' = 'heuristic'; let note: string | null = null;
+  let outcome: AiOutcome = { status: 'no_key' };
+  // Accounting: automatic runs are charged to the enquiry's owner (and limited per account); administrator re-runs are charged to the administrator (exempt from the per-account limit).
+  const trigger: UsageTrigger = opts.trigger ?? (actor ? 'admin_rerun' : 'system');
+  const usage: UsageContext = { db, feature: 'assessment', trigger, userId: actor?.id ?? enq.user_id ?? null, enquiryId, usageIds: [], enforceUserLimit: !['admin_rerun', 'ai_check'].includes(trigger) };
   const ruleOverall = overallComplexity(rules);
-  if (config.anthropicKey && !opts.forceHeuristic) {
+  const unavailable = aiUnavailableReason();
+  if (opts.forceHeuristic) { note = 'Rules-based assessment requested.'; outcome = { status: 'rules_requested' }; }
+  else if (unavailable === 'disabled') { note = 'AI is switched off (AI_ENABLED=false); rules-based assessment used.'; outcome = { status: 'disabled' }; }
+  else if (unavailable === 'no_key') { note = 'GEMINI_API_KEY not configured; rules-based assessment used.'; outcome = { status: 'no_key' }; }
+  else {
     try {
       ai = await callModel({
         category, answers: labelledAnswers(answers), custom_requirements: enq.custom_requirements,
         requirements: reqs.map(({ key, label, status, detail }) => ({ key, label, status, detail })),
         rule_based_complexity: rules, uploaded_file_names_only: assets.map((a) => ({ category: a.category, name: a.original_name, description: a.description })),
-      }, opts.fetchImpl);
-      source = 'ai';
-    } catch (e: any) { note = `AI analysis unavailable (${String(e?.message ?? e).slice(0, 120)}); rules-based assessment used.`; }
-  } else note = config.anthropicKey ? 'Rules-based assessment requested.' : 'ANTHROPIC_API_KEY not configured; rules-based assessment used.';
+      }, opts.fetchImpl, usage, { sleep: opts.sleep });
+      source = 'ai'; outcome = { status: 'used' };
+    } catch (e: any) {
+      const cls = e instanceof AiProviderError ? e.errorClass : 'provider_error';
+      if (cls === 'budget_exhausted' || cls === 'user_limit') {
+        // Our own usage controls refused the call: nothing was sent to the provider.
+        note = cls === 'user_limit' ? 'AI assessment limit for this account reached today; rules-based assessment used.' : "Today's AI token budget is used up; rules-based assessment used.";
+        outcome = { status: cls, errorClass: cls };
+      } else {
+        note = `AI analysis unavailable (${String(e?.message ?? e).slice(0, 120)}); rules-based assessment used.`; outcome = { status: 'failed', errorClass: cls };
+        await markFallback(db, usage.usageIds);
+      }
+    }
+  }
 
   // Effective complexity: AI may move a score by at most ±1 from the rules score. Admin can edit afterwards.
   const scores = rules.map((r) => {
@@ -115,7 +138,8 @@ export async function runAssessment(db: Db, enquiryId: string, actor: AuthUser |
     await audit(q, actor, 'assessment.run', 'enquiry', enquiryId, { assessment: a!.id, source, version: v!.v });
     return a!.id;
   });
-  return { id, source, note };
+  await linkAssessment(db, usage.usageIds, id);
+  return { id, source, note, ai: outcome };
 }
 
 export async function latestAssessment(q: Q, enquiryId: string) {

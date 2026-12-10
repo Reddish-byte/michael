@@ -1,0 +1,100 @@
+# Production setup — storage, email and administrators
+
+> Hosting: the whole application runs as **one Render web service** (site + API + workers). The exact dashboard configuration, build/start commands, environment variables, backups and rollback limits are in **`docs/RENDER_DEPLOYMENT.md`**. This page covers the third-party services.
+
+Everything here is configuration **you** do in each provider's dashboard. Secrets go straight into your hosting provider's environment
+settings — never into chat, Git, or `.env.example`. A production server **refuses to start** until the required settings below are present.
+
+## What is verified, and what is not
+| Area | Unit-tested | Integration-tested (real DB, local fakes) | Tested against the REAL provider |
+|---|---|---|---|
+| Local file storage | ✅ | ✅ | n/a |
+| R2 object storage | ✅ (key safety) | ✅ **protocol-level**: the real AWS client against a local fake S3 that verifies SigV4 signatures | ❌ **not yet** — needs your R2 credentials |
+| Email queue, retries, timeouts, idempotency, safe errors | ✅ | ✅ against a local fake of the Resend API | ❌ **not yet** — needs your Resend key + verified domain |
+| Sign-in code security, rate limits, enumeration | ✅ | ✅ | n/a (real email delivery ❌ not yet) |
+| Admin provisioning, revocation, alerts | ✅ | ✅ (also on PostgreSQL 16) | n/a |
+| Paystack sandbox flow | ✅ | ✅ against a local fake of Paystack | ❌ **not yet** — see `PAYSTACK_SANDBOX.md` §3b |
+
+## 1. Files — Cloudflare R2
+Why: deployed servers have ephemeral disks, so files saved locally are lost on redeploy. R2 offers S3-compatible private storage.
+(Pricing/limits: check Cloudflare's current R2 pricing page yourself before you rely on the free allowance; I have not confirmed whether a payment method is required to enable R2.)
+
+1. Cloudflare dashboard → **R2** → **Create bucket** (any name, e.g. `creston-uploads`). Leave it **private**: do **not** enable the public `r2.dev` URL or attach a custom domain.
+2. R2 → **Manage API tokens** → **Create API token** → permission **Object Read & Write**, scope it to **that one bucket**. Copy the *Access Key ID* and *Secret Access Key* (shown once).
+3. R2 overview page → copy your **Account ID**.
+4. Set these in your host's environment:
+
+| Variable | Value |
+|---|---|
+| `STORAGE_DRIVER` | `r2` |
+| `R2_ACCOUNT_ID` | your Cloudflare account id |
+| `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` | from step 2 |
+| `R2_BUCKET` | the bucket name |
+| `R2_PREFIX` | optional, default `uploads/` |
+
+How it behaves: files are validated (type allow-list, magic bytes, size cap, optional ClamAV), stored under a random 48-hex key (the client's file name never reaches the bucket),
+and **downloaded only through the app after an ownership/admin check** — the bucket is never public. If the bucket is unreachable the app answers a generic 503 and stores nothing.
+A configured virus scanner that cannot answer **rejects** the upload (fails closed).
+
+### Existing files (uploaded before R2)
+Every existing file keeps working: each record stores where its file lives (`storage = 'local'` for all existing rows), and downloads go to that place — even after you switch to R2.
+To move old files into R2 **run this on the machine that still holds them**:
+
+```
+npm run storage:migrate            # DRY RUN — verifies every local file, copies nothing
+npm run storage:migrate -- --apply # copies each file, reads it back from R2, checks size + SHA-256, then switches that record
+```
+It never deletes or modifies local files, skips anything that fails verification (reported, still served locally), and is safe to re-run. Delete local copies yourself once you are satisfied.
+If you deploy to a fresh host *without* the old files and without migrating first, those old records will answer "This file is not available" — migrate first.
+
+## 2. Email — Resend
+1. Resend → **Domains** → add your domain (a sending subdomain such as `mail.yourdomain.com` is fine) and add the DNS records Resend shows. Wait until it says **Verified**.
+   Until then Resend only delivers to your own account address (per [Resend's docs](https://resend.com/docs/knowledge-base/403-error-resend-dev-domain)), and the server refuses a `resend.dev` sender in production.
+2. Resend → **API Keys** → create a key (sending access).
+3. Set `RESEND_API_KEY` and `MAIL_FROM` (e.g. `Creston <hello@mail.yourdomain.com>` — an address on the verified domain).
+
+How it behaves:
+- **Sign-in emails** are sent immediately and **never stored** (only a delivery record without the body). If sending fails the user sees "couldn't send, try again".
+- **All other emails** (welcome, clarification questions, quotation ready, deposit receipt, project updates, administrator alerts) go into the `outbox` queue **inside the same database
+  transaction** as the event that caused them — a payment is recorded first, the email is sent afterwards by a background worker. A mail outage can never block or undo a payment.
+- Failed sends retry with backoff: 7 attempts at +0, +1 min, +6 min, +36 min, +2.6 h, +8.6 h and +20.6 h (a 10-second limit per attempt). Every attempt in a round sends the same `Idempotency-Key`
+  (`creston-outbox-<id>-r<round>`), so if Resend accepted a message but the reply was lost, the retry is answered with the original result, not a second email. **Resend remembers a key for 24 hours**, so the schedule finishes
+  inside that window and the worker refuses to START any attempt more than 23 hours after the round began (the email is marked failed instead, and you are alerted).
+  HTTP 409 is read by its meaning: `concurrent_idempotent_requests` is retried later; `invalid_idempotent_request` (same key, different content) and unknown 409s are permanent. Other permanent rejections
+  (bad key, unverified domain, invalid address) stop immediately. **Admin → Outbox** shows honest status (`queued` / `sent` / `failed`), attempts and the safe error, with a **Retry** button.
+  "Delivered" means Resend accepted it.
+- **This is at-least-once delivery, not exactly-once.** A manual **Retry** starts a *new round* (new key). If the earlier failure was *ambiguous* (a timeout, dropped connection or provider error — the provider may
+  have delivered it), the page warns that retrying could send a duplicate and requires confirmation, which is recorded in the audit log. Retrying after a clear rejection (e.g. unverified domain, now fixed) is safe.
+- **Administrators are emailed** about new enquiries, answered clarifications, accepted quotations, confirmed/problem payments, revision requests, client messages (at most hourly per project) and operational
+  failures (e.g. a payment webhook that cannot be processed) — whether or not they have ever signed in.
+
+## 3. Administrators
+- The **only** way to become an administrator is to be listed in the server's `ADMIN_EMAILS` environment variable (comma-separated). There is no admin registration, no default account, no password anywhere.
+- At startup each listed address gets an admin account (audit entry `admin.provisioned`), so alerts reach them immediately. **First login** is the normal flow: open `/auth`, enter the address,
+  type the one-time code from the email, and you land in `/admin`.
+- Removing an address from `ADMIN_EMAILS` and restarting **demotes** that person to a normal client and **signs them out of every session** (audit entry `admin.demoted`).
+- An empty list never demotes anyone. Production refuses to start with an empty list.
+
+## 4. All new settings
+| Variable | Needed in production | Notes |
+|---|---|---|
+| `STORAGE_DRIVER` | **yes (`r2`)** | `local` only in development |
+| `R2_ACCOUNT_ID` (or `R2_ENDPOINT`) | yes | `R2_ENDPOINT` must be `https://…`; only for other S3-compatible services |
+| `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET` | yes | token limited to the one bucket |
+| `R2_PREFIX` | no | default `uploads/` |
+| `RESEND_API_KEY`, `MAIL_FROM` | **yes** | `MAIL_FROM` must be on a verified domain, never `resend.dev` |
+| `ADMIN_EMAILS` | **yes** | the explicit administrator list |
+| `RESEND_API_URL`, `MAIL_TIMEOUT_MS` | **must be unset** | test-only; production refuses to start if `RESEND_API_URL` is set |
+| `AI_ENABLED`, `AI_DAILY_TOKEN_BUDGET`, `AI_USER_DAILY_ASSESSMENTS` | no | AI kill switch and daily limits — see `docs/AI.md`. **Launch decision: set `AI_ENABLED=false` and leave `GEMINI_API_KEY` unset** — set it explicitly, because when unset AI turns on as soon as a key exists. Rules-based assessment runs with no Gemini request. `CUSTOMER_AI_ENABLED` must not be set to true (the server refuses to start) |
+| `AI_TIMEOUT_MS` | no | seconds-scale ceiling for one AI-provider call, default 45000 ms; a stalled provider is abandoned and the rules-based assessment is used |
+| `ADMIN_EMAILS` | **yes** | every entry must be a valid address; placeholders like `you@example.com` are refused, and at least one is required |
+
+## 5. Database changes
+One additive migration, `server/migrations/002_mail_queue_and_storage.sql`, applied automatically (under a lock) at the next start. It adds queue columns to `outbox` (including `retry_round`, `first_attempt_at` and `ambiguous` for the retry rules), a `storage` column to
+`uploaded_assets` (default `'local'`), classifies old outbox rows as sent/failed, and **overwrites the stored body of old "Your sign-in code" emails** with a placeholder (they held single-use codes).
+Nothing is deleted. Back up the database first as you would before any deploy.
+
+## 6. Migration 003 (AI ledger and quotation notes)
+`server/migrations/003_ai_usage_and_quote_notes.sql` is additive: it creates `ai_usage` (accounting metadata only), adds `quotations.client_notes` (the only quotation note customers see) and a trigger that freezes it once a quotation is issued. The existing `quotations.notes` becomes **internal only** — customers previously received it, including generated analysis text. Existing quotations keep their internal notes and have no client note; if you relied on `notes` being shown to a client, re-state it in the new "Note shown to the client" field when you next create a version. Nothing is deleted.
+
+`server/migrations/004_ai_provider_gemini.sql` (also additive) records the switch of AI provider to Google Gemini: it only changes the default of `ai_usage.provider` to `gemini` and adds column comments. No data is touched.

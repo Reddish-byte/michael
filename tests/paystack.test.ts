@@ -12,12 +12,14 @@ const SK = 'sk_' + 'test_fakekey1234567890';
 const FAKE_LIVE = 'sk_' + 'live_abcdef123456';
 const WH = 'whsec_' + 'fake_webhook_secret_123';
 process.env.NODE_ENV = 'test';
+process.env.DEV_REVEAL = 'true'; // explicit opt-in: these tests read sign-in codes from the dev reveal
+process.env.APP_URL = 'https://app.creston-studio.com'; // payment callbacks must be built from this configured URL
 process.env.ADMIN_EMAILS = 'admin@test.dev';
 process.env.PAYMENT_MODE = 'paystack';
 process.env.PAYSTACK_SECRET_KEY = SK;
 process.env.PAYSTACK_WEBHOOK_SECRET = WH;
 process.env.UPLOAD_DIR = path.join(os.tmpdir(), 'creston-ps-uploads-' + process.pid);
-process.env.ANTHROPIC_API_KEY = '';
+process.env.GEMINI_API_KEY = '';
 process.env.AUTH_RATE_LIMIT_MULTIPLIER = '100'; // many test sign-ins from one IP
 
 // ───────────────────────── fake Paystack API (a real HTTP server)
@@ -284,6 +286,7 @@ describe('checkout initialisation', () => {
     expect(call.auth).toBe(`Bearer ${SK}`);
     expect(call.body.amount).toBe(quote.deposit_kobo); expect(call.body.currency).toBe('NGN'); expect(call.body.reference).toBe(r.json.reference);
     expect(call.body.callback_url).toMatch(/\/app\/pay\/return$/);
+    expect(call.body.callback_url).toBe('https://app.creston-studio.com/app/pay/return'); // exactly the configured APP_URL, never a request header
     expect(call.body.metadata).toMatchObject({ quotation_id: qid, payment_kind: 'deposit', enquiry_ref: enq.ref });
     expect(r.json.authorization_url).toContain(r.json.reference); expect(JSON.stringify(r.json)).not.toContain(SK);
   });
@@ -544,5 +547,85 @@ describe('deposit policy, quotation binding and commencement gate', () => {
 describe('hygiene', () => {
   it('no secret (API key or webhook secret) was ever written to the console', () => {
     const joined = logs.join('\n'); expect(joined).not.toContain('test_fakekey'); expect(joined).not.toContain('fake_webhook_secret'); expect(joined).not.toContain('abcdef123456');
+  });
+});
+
+// ═════════════════════════════════════ notifications and the sandbox evidence report
+// (integration-tested against the LOCAL fake of Paystack and a stubbed mail provider — not real Paystack or Resend)
+describe('payment notifications are durable and cannot block settlement', () => {
+  it('queues the client receipt and administrator alerts inside settlement — once — and reports nothing as delivered', async () => {
+    fake.reset(); const { a, qid } = await prepare(); const ref = (await pay(a, qid)).json.reference; fake.complete(ref); const evt = successEvt(ref, fake.tx.get(ref)!.amount);
+    await sendWebhook(evt); await poll(async () => (await row(ref)).status === 'paid'); const p = await row(ref);
+    const out = await db.query(`select to_email, kind, status, delivered, dedupe_key, subject from outbox where dedupe_key = $1 or subject like $2 order by id`, [`pay-receipt:${p.id}`, `%${(await db.one('select ref from enquiries where id = $1', [p.enquiry_id])).ref}%`]);
+    const receipts = out.filter((m: any) => m.dedupe_key === `pay-receipt:${p.id}`); // exactly one receipt per payment
+    expect(receipts).toHaveLength(1); expect(receipts[0]).toMatchObject({ kind: 'client', status: 'queued', delivered: false, subject: expect.stringMatching(/^Payment received/) });
+    expect(out.filter((m: any) => m.kind === 'admin' && /Deposit received/.test(m.subject)).map((m: any) => m.to_email)).toContain('admin@test.dev');
+    const count = (await db.one('select count(*)::int as n from outbox')).n;
+    await sendWebhook(evt); await sendWebhook({ ...evt, data: { ...evt.data, id: 999999 } }); await new Promise((r) => setTimeout(r, 400)); // duplicate deliveries
+    expect((await db.one('select count(*)::int as n from outbox')).n).toBe(count); // no duplicate notifications
+  });
+
+  it('settles promptly and completely even when the mail provider hangs forever — the provider is never called inside settlement', async () => {
+    const { config: cfg } = await import('../server/config'); const { processOutbox } = await import('../server/lib/mail');
+    fake.reset(); const { a, qid } = await prepare(); const ref = (await pay(a, qid)).json.reference; fake.complete(ref);
+    const real = globalThis.fetch; const providerCalls: string[] = [];
+    cfg.resendKey = 're_' + 'fakekey1234567890'; process.env.RESEND_API_URL = 'http://127.0.0.1:9/emails'; process.env.MAIL_TIMEOUT_MS = '300';
+    globalThis.fetch = ((url: any, init: any) => {
+      if (String(url).includes(':9/emails')) { // a provider that accepts the request and never answers; like the real fetch, the stub honours the abort signal
+        providerCalls.push(String(url));
+        return new Promise((_, reject) => init?.signal?.addEventListener('abort', () => reject(Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' }))));
+      }
+      return real(url, init);
+    }) as any;
+    try {
+      const t0 = Date.now(); await sendWebhook(successEvt(ref, fake.tx.get(ref)!.amount));
+      await poll(async () => (await row(ref)).status === 'paid', 5000);
+      expect(Date.now() - t0).toBeLessThan(3000); expect(providerCalls).toEqual([]); // settlement never waited on, or even called, the mail provider
+      const pid = (await row(ref)).id;
+      expect((await db.one(`select status from outbox where dedupe_key = $1`, [`pay-receipt:${pid}`])).status).toBe('queued');
+      // The outage only affects delivery: the worker times out, keeps the email queued for retry, and the payment stays paid.
+      // (earlier tests left many unrelated queued emails; push them out of the way so this run attempts only this payment's emails)
+      await db.query(`update outbox set next_attempt_at = now() + interval '1 day' where status = 'queued' and id < (select min(id) from outbox where dedupe_key = $1)`, [`pay-receipt:${pid}`]);
+      const run = await processOutbox(db, { limit: 50 }); expect(providerCalls.length).toBeGreaterThan(0); expect(run.sent).toBe(0);
+      expect((await db.one(`select status, delivered, last_error from outbox where dedupe_key = $1`, [`pay-receipt:${pid}`]))).toMatchObject({ status: 'queued', delivered: false, last_error: 'provider timed out' });
+      expect((await row(ref)).status).toBe('paid');
+    } finally { globalThis.fetch = real; cfg.resendKey = ''; delete process.env.RESEND_API_URL; delete process.env.MAIL_TIMEOUT_MS; }
+  });
+});
+
+describe('sandbox evidence report', () => {
+  const report = async (ref: string) => (await ADMIN('GET', `/api/admin/payments/sandbox-report?reference=${encodeURIComponent(ref)}`)).json;
+  const check = (rep: any, id: string) => rep.payments[0].checks.find((c: any) => c.id === id);
+
+  it('is admin-only, read-only, and never shows secrets', async () => {
+    fake.reset(); const { a, qid } = await prepare(); const ref = (await pay(a, qid)).json.reference;
+    expect((await a('GET', '/api/admin/payments/sandbox-report')).status).toBe(403);
+    const before = JSON.stringify(await db.query('select status from payments order by id')); const r = await ADMIN('GET', `/api/admin/payments/sandbox-report?reference=${ref}`);
+    expect(r.status).toBe(200); expect(JSON.stringify(r.json)).not.toContain(SK); expect(JSON.stringify(r.json)).not.toContain(WH); expect(JSON.stringify(await db.query('select status from payments order by id'))).toBe(before);
+    expect(r.json).toMatchObject({ mode: 'paystack', key_type: 'test', webhook_secret_configured: true });
+  });
+
+  it('before payment: acceptance and the 70% deposit are proven, everything that needs Paystack is "not demonstrated" (null) — never a pass', async () => {
+    fake.reset(); const { a, qid } = await prepare(); const ref = (await pay(a, qid)).json.reference; const rep = await report(ref);
+    expect(rep.payments).toHaveLength(1); expect(check(rep, 'quotation_accepted').pass).toBe(true); expect(check(rep, 'deposit_is_70_percent').pass).toBe(true);
+    for (const id of ['transaction_completed', 'webhook_signature_real_event', 'no_duplicate_settlement', 'notifications_queued']) expect(check(rep, id).pass, id).toBeNull();
+    expect(check(rep, 'server_verified').pass).toBeNull(); expect(check(rep, 'state_updated').pass).toBe(false); expect(rep.payments[0].complete).toBe(false);
+  });
+
+  it('refuses to count a checkout that is not on a Paystack host (so the local fake can never pass step 3)', async () => {
+    fake.reset(); const { a, qid } = await prepare(); const ref = (await pay(a, qid)).json.reference; const c = check(await report(ref), 'checkout_initialised');
+    expect(c.pass).toBe(false); expect(c.detail).toContain('127.0.0.1');
+  });
+
+  it('after a verified webhook settlement every step but the Paystack-host check is proven, and duplicates are shown as absorbed', async () => {
+    fake.reset(); const { a, qid } = await prepare(); const ref = (await pay(a, qid)).json.reference; fake.complete(ref); const evt = successEvt(ref, fake.tx.get(ref)!.amount);
+    await sendWebhook(evt); await poll(async () => (await row(ref)).status === 'paid');
+    let rep = await report(ref); expect(check(rep, 'no_duplicate_settlement').pass).toBeNull(); // one delivery so far: duplicate handling not yet demonstrated
+    await sendWebhook({ ...evt, data: { ...evt.data, id: 777001 } }); await poll(async () => (await db.one(`select count(*)::int as n from webhook_events where reference = $1 and processed_at is not null`, [ref])).n >= 2);
+    rep = await report(ref);
+    for (const id of ['quotation_accepted', 'deposit_is_70_percent', 'transaction_completed', 'server_verified', 'webhook_signature_real_event', 'linked_to_quotation', 'no_duplicate_settlement', 'state_updated', 'notifications_queued'])
+      expect(check(rep, id).pass, `${id}: ${check(rep, id).detail}`).toBe(true);
+    expect(check(rep, 'checkout_initialised').pass).toBe(false); expect(rep.payments[0].checks.filter((c: any) => c.pass !== true).map((c: any) => c.id)).toEqual(['checkout_initialised']);
+    expect(check(rep, 'webhook_signature_real_event').detail).toContain('v1');
   });
 });

@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { config } from '../config';
 import type { Db, Q } from './db';
 import { audit, notify, notifyAdmins, makeRef } from './audit';
-import { sendMail } from './mail';
+import { enqueueMail } from './mail';
 import { canTransition } from '../../shared/workflow';
 import { HttpError } from './http';
 import { initializeTransaction, verifyTransaction, ProviderTx, VerifyOutcome } from './paystack';
@@ -95,6 +95,8 @@ async function markUnpaid(db: Q, reference: string, status: 'failed' | 'abandone
  * currency (and metadata quotation if present). Everything else leaves the payment unpaid.
  */
 export async function settleVerified(db: Db, reference: string, evidence: { source: 'verify' | 'webhook' | 'mock'; tx: ProviderTx }): Promise<{ status: Settlement }> {
+  // Mock evidence can never settle a payment in production — refused before any database access.
+  if (evidence.source === 'mock' && config.isProd) throw new HttpError(404, 'Not found');
   return db.tx(async (q) => {
     const p = await q.one<any>('select * from payments where reference = $1 for update', [reference]);
     if (!p) return { status: 'unknown_reference' as const };
@@ -149,9 +151,10 @@ export async function settleVerified(db: Db, reference: string, evidence: { sour
       }
       await notify(q, enq.user_id, 'payment', 'Deposit confirmed', `Your project ${enq.ref} is unlocked.`, `/app/projects/${proj.id}/welcome`);
       await notifyAdmins(q, 'payment', `Deposit received — ${enq.ref}`, `${enq.name ?? enq.email}`, `/admin/enquiries/${enq.id}`);
-      await sendMail(q, enq.email, `Payment received — ${enq.ref}`, `Thank you. Your deposit has been verified and your project is unlocked. Receipt: ${receipt}.`);
+      // Queued (a plain INSERT) inside this transaction: the payment is durable first, the email is sent later by the worker, and a mail outage cannot touch settlement.
+      await enqueueMail(q, { to: enq.email, subject: `Payment received — ${enq.ref}`, body: `Thank you. Your deposit has been verified and your project is unlocked. Receipt: ${receipt}.\n\nOpen your project: ${config.appUrl}/app/projects/${proj.id}\n\n— Creston`, kind: 'client', dedupeKey: `pay-receipt:${p.id}` });
     } else {
-      await notify(q, enq.user_id, 'payment', 'Payment confirmed', `${p.kind} payment received. Receipt ${receipt}.`);
+      await notify(q, enq.user_id, 'payment', 'Payment confirmed', `${p.kind} payment received. Receipt ${receipt}.`, undefined, { email: true, dedupeKey: `pay-receipt:${p.id}` });
       await notifyAdmins(q, 'payment', `${p.kind} payment received — ${enq.ref}`, undefined, `/admin/enquiries/${enq.id}`);
     }
     return { status: 'paid' as const };
@@ -160,6 +163,7 @@ export async function settleVerified(db: Db, reference: string, evidence: { sour
 
 /** Development stand-in for the provider (PAYMENT_MODE=mock). Runs through the SAME validation as a real settlement. */
 export async function settleMock(db: Db, reference: string) {
+  if (config.isProd) throw new HttpError(404, 'Not found'); // development stand-in: unreachable in production, checked before any database access
   const p = await db.one<any>('select * from payments where reference = $1', [reference]);
   if (!p) return { status: 'unknown_reference' as const };
   return settleVerified(db, reference, { source: 'mock', tx: { reference, amount: Number(p.amount_kobo), currency: p.currency, id: 'mock', status: 'success', metadata: null, raw: { mock: true } } });

@@ -1,8 +1,8 @@
 import { Router } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import multer from 'multer';
-import fs from 'node:fs';
-import path from 'node:path';
 import crypto from 'node:crypto';
+import { pipeline } from 'node:stream';
 import { z } from 'zod';
 import { config } from '../config';
 import type { Db } from '../lib/db';
@@ -13,11 +13,72 @@ import { BUDGET_BANDS, CATEGORIES, Category, QUESTIONS, TIMELINES, validateAnswe
 import { CLIENT_EDITABLE, canTransition, Status } from '../../shared/workflow';
 import { CATEGORIES as ASSET_CATEGORIES, safeName, scanBuffer, validateUpload } from '../lib/files';
 import { latestAssessment, loadAnswers, runAssessment } from '../lib/assess';
+import { trackBackground } from '../lib/background';
+import { activeStore, storeFor, StorageError, type StorageKind } from '../lib/storage';
 import { applyProviderStatus, initPayment, settleMock, settleVerified } from '../lib/payments';
 import { verifyTransaction } from '../lib/paystack';
 import { config as cfg } from '../config';
 
-export const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: config.maxUploadBytes, files: 1 } });
+/**
+ * Upload parsing is held in memory, so every dimension of a multipart request is bounded (not just the file):
+ *  - fileSize: the 25 MB (MAX_UPLOAD_MB) per-file cap;  files/parts/fields: a legitimate upload is 1 file + at most 3 short text fields;
+ *  - fieldSize: a text field (description/category/kind) is at most 4 KB.  Without these, a signed-in user could send thousands of fields and exhaust memory.
+ */
+export const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: config.maxUploadBytes, files: 1, fields: 6, parts: 8, fieldSize: 4096, fieldNameSize: 50, headerPairs: 50 },
+});
+
+/** Multipart framing + the few short fields: anything declared larger than the file cap plus this is refused before a byte is read. */
+const UPLOAD_OVERHEAD_BYTES = 256 * 1024;
+/** How long a refused upload's connection stays open (not read from) so the client can receive the 413 before the connection is closed. */
+const REFUSAL_LINGER_MS = 1000;
+/**
+ * Answer 413 to an upload WITHOUT reading any more of its body, then close the connection shortly afterwards ("lingering close").
+ * Closing at once is what `Connection: close` does, but closing a socket that still holds unread request data makes the OS send a reset,
+ * and a reset can destroy the 413 before the client reads it (the client then sees only ECONNRESET — observed on Windows, and on Linux under timing changes).
+ * While lingering nothing is read: the request is paused, so the kernel buffers fill and the sender is throttled; the socket is then destroyed regardless.
+ */
+function refuseUploadBody(req: Request, res: Response) {
+  req.unpipe(); req.removeAllListeners('data'); req.removeAllListeners('readable'); // detach every consumer (multer's parser and its drain)
+  req.read(0); req.pause(); // mark the body as handled so Node does not "dump" (read and discard) it after the response, and stop reading
+  const sock = req.socket as (typeof req.socket & { destroySoon?: () => void }) | undefined;
+  const close = setTimeout(() => sock?.destroy(), REFUSAL_LINGER_MS); close.unref();
+  sock?.once('close', () => clearTimeout(close));
+  // If the client itself asked for `Connection: close`, Node would destroy the socket the moment the 413 is flushed (same reset race).
+  // For this refused connection only, let that step send our FIN (no more data from us) and leave the teardown to the timer above.
+  if (sock && typeof sock.destroySoon === 'function') sock.destroySoon = () => { sock.end(); };
+  res.status(413).json({ error: 'File too large' });
+}
+
+export function rejectOversizedUpload(req: Request, res: Response, next: NextFunction) {
+  const declared = Number(req.headers['content-length']);
+  if (Number.isFinite(declared) && declared > config.maxUploadBytes + UPLOAD_OVERHEAD_BYTES) return refuseUploadBody(req, res); // refused on its headers; the body is never read
+  next(); // chunked uploads (no Content-Length) are still stopped by the multer limits above, and their total size by boundedUpload below
+}
+
+/**
+ * multer.single(field) with a cap on the TOTAL body of a chunked upload (no Content-Length), at the same limit rejectOversizedUpload applies to a declared size.
+ * Why: when multer hits a limit (e.g. an oversized text field) it drains — reads and discards — the rest of the body before answering. Memory stays flat, but a
+ * chunked body never ends until the client stops, so one request could hold a connection and keep the server reading indefinitely (measured: 787 MB in 8 s, no answer).
+ * Requests with a Content-Length are already bounded (Node enforces the declared length, and anything over the limit is refused on its headers), so this never fires for them.
+ */
+const UPLOAD_BODY_LIMIT = config.maxUploadBytes + UPLOAD_OVERHEAD_BYTES;
+export function boundedUpload(field: string) {
+  const parseUpload = upload.single(field);
+  return (req: Request, res: Response, next: NextFunction) => {
+    let received = 0; let stopped = false;
+    parseUpload(req, res, (err?: unknown) => { if (!stopped) next(err); });
+    if (!req.readableFlowing) return; // multer did not take the body (not multipart): nothing to count, and a listener would start a flow nobody consumes
+    req.on('data', (chunk: Buffer) => { // multer piped the body synchronously above, so this listener sees every chunk alongside it
+      received += chunk.length;
+      if (stopped || received <= UPLOAD_BODY_LIMIT) return;
+      stopped = true; // from here multer's own callback is ignored: this request has its answer
+      if (res.headersSent) { req.socket?.destroy(); return; }
+      refuseUploadBody(req, res);
+    });
+  };
+}
 
 /** Validate, scan and store an uploaded file. Returns the asset row. */
 export async function storeAsset(db: Db, userId: string, file: Express.Multer.File | undefined, meta: { enquiryId?: string | null; projectId?: string | null; kind: 'client' | 'deliverable' | 'message'; category?: string; description?: string }) {
@@ -26,14 +87,22 @@ export async function storeAsset(db: Db, userId: string, file: Express.Multer.Fi
   if (!v.ok) throw new HttpError(415, v.error);
   const scan = await scanBuffer(file.buffer);
   if (scan === 'infected') throw new HttpError(422, 'The file was rejected by the malware scanner.');
-  fs.mkdirSync(config.uploadDir, { recursive: true });
-  const stored = crypto.randomBytes(24).toString('hex') + '.' + v.ext;
-  fs.writeFileSync(path.join(config.uploadDir, stored), file.buffer, { mode: 0o600 });
+  // A scanner IS configured but could not give an answer: fail closed rather than store an unchecked file.
+  if (scan === 'error') throw new HttpError(503, 'We could not safely check this file right now. Please try again shortly.');
+  const store = activeStore();
+  const stored = crypto.randomBytes(24).toString('hex') + '.' + v.ext; // random, never derived from the client's file name
+  try { await store.put(stored, file.buffer, { contentType: v.mime }); }
+  catch (e) { console.error('[storage] upload failed:', e instanceof StorageError ? e.message : 'unexpected error'); throw new HttpError(503, 'File storage is temporarily unavailable. Please try again shortly.'); }
   const cat = (ASSET_CATEGORIES as readonly string[]).includes(meta.category ?? '') ? meta.category! : 'other';
-  return db.one<any>(
-    `insert into uploaded_assets (enquiry_id, project_id, user_id, kind, category, description, original_name, stored_name, mime, size, sha256, scan_status)
-     values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) returning id, original_name, category, description, mime, size, scan_status, kind, created_at`,
-    [meta.enquiryId ?? null, meta.projectId ?? null, userId, meta.kind, cat, (meta.description ?? '').slice(0, 500) || null, safeName(file.originalname), stored, v.mime, file.size, sha256(file.buffer), scan]);
+  try {
+    return await db.one<any>(
+      `insert into uploaded_assets (enquiry_id, project_id, user_id, kind, category, description, original_name, stored_name, mime, size, sha256, scan_status, storage)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) returning id, original_name, category, description, mime, size, scan_status, kind, created_at`,
+      [meta.enquiryId ?? null, meta.projectId ?? null, userId, meta.kind, cat, (meta.description ?? '').slice(0, 500) || null, safeName(file.originalname), stored, v.mime, file.size, sha256(file.buffer), scan, store.kind]);
+  } catch (e) {
+    await store.delete(stored).catch(() => {}); // do not leave an orphaned object behind a failed insert
+    throw e;
+  }
 }
 
 const answerSchema = z.object({
@@ -41,9 +110,16 @@ const answerSchema = z.object({
   unsure: z.boolean().optional(), skipped: z.boolean().optional(), note: z.string().max(2000).optional(),
 });
 
+/** The ONLY quotation columns a customer receives. `notes` (internal pricing assumptions, generated analysis) is deliberately absent; `client_notes` is the customer-visible note. */
+const CLIENT_QUOTATION_FIELDS = ['id', 'enquiry_id', 'version', 'kind', 'parent_quotation_id', 'status', 'currency', 'subtotal_kobo', 'discount_kobo', 'total_kobo', 'deposit_pct', 'deposit_kobo', 'balance_kobo',
+  'title', 'description', 'scope', 'deliverables', 'milestones', 'timeline_weeks', 'client_notes', 'issued_at', 'accepted_at', 'created_at'] as const;
+
 export function clientRoutes(db: Db) {
   const r = Router();
   r.get('/questionnaire', (_req, res) => res.json({ categories: CATEGORIES, questions: QUESTIONS, budgetBands: BUDGET_BANDS, timelines: TIMELINES, assetCategories: ASSET_CATEGORIES }));
+
+  // Fake-checkout confirmation: a hard 404 for EVERY caller (signed in or not) unless mock mode is explicitly on outside production.
+  r.all('/payments/mock-confirm', (_req, _res, next) => (config.mockPaymentsAllowed ? next() : next(new HttpError(404, 'Not found'))));
 
   r.use(requireAuth);
 
@@ -105,7 +181,7 @@ export function clientRoutes(db: Db) {
       await notifyAdmins(q, 'enquiry', `New enquiry ${e.ref}`, `${e.category.replace('_', ' ')} — ${req.user!.email}`, `/admin/enquiries/${e.id}`);
     });
     // Assessment runs in the background so the client is never kept waiting on the AI call.
-    void runAssessment(db, e.id, null).catch((err) => console.error('[assessment]', err));
+    trackBackground(runAssessment(db, e.id, null, { trigger: 'submit' }).catch(async (err) => { console.error('[assessment]', err); await notifyAdmins(db, 'ops', `Automatic assessment failed — ${e.ref}`, 'Open the enquiry and use "Re-run assessment".', `/admin/enquiries/${e.id}`).catch(() => {}); })); // tracked: a graceful shutdown waits for it (bounded) before closing the database
     res.json({ ok: true });
   });
 
@@ -117,7 +193,7 @@ export function clientRoutes(db: Db) {
   });
 
   // ── Assets
-  r.post('/enquiries/:id/assets', rateLimit('upload', 60, 3_600_000, (q) => q.user!.id), upload.single('file'), async (req, res) => {
+  r.post('/enquiries/:id/assets', rateLimit('upload', 60, 3_600_000, (q) => q.user!.id), rejectOversizedUpload, boundedUpload('file'), async (req, res) => {
     const e = await ownedEnquiry(db, req.params.id, req.user!);
     if (['completed', 'cancelled'].includes(e.status)) throw new HttpError(409, 'Enquiry is closed.');
     const a = await storeAsset(db, req.user!.id, req.file, { enquiryId: e.id, kind: 'client', category: String(req.body.category ?? ''), description: String(req.body.description ?? '') });
@@ -128,7 +204,8 @@ export function clientRoutes(db: Db) {
     const a = await db.one<any>('select a.*, e.status as enq_status from uploaded_assets a left join enquiries e on e.id = a.enquiry_id where a.id = $1', [uuidParam(req.params.id)]);
     if (!a || a.user_id !== req.user!.id || a.kind !== 'client' || (a.enq_status && !CLIENT_EDITABLE.includes(a.enq_status))) throw new HttpError(404, 'Not found');
     await db.query('delete from uploaded_assets where id = $1', [a.id]);
-    fs.rmSync(path.join(config.uploadDir, a.stored_name), { force: true });
+    // The record is gone; remove the bytes too. A storage hiccup must not resurrect the record, so it is only logged.
+    try { await storeFor(a.storage as StorageKind).delete(a.stored_name); } catch (e) { console.error('[storage] could not delete object for removed asset', a.id, e instanceof StorageError ? e.message : ''); }
     await audit(db, req.user, 'asset.delete', 'asset', a.id); res.json({ ok: true });
   });
   r.get('/assets/:id/download', async (req, res) => {
@@ -136,10 +213,16 @@ export function clientRoutes(db: Db) {
     const owner = a?.enq_owner ?? a?.proj_owner ?? a?.user_id;
     if (!a || (req.user!.role !== 'admin' && owner !== req.user!.id)) throw new HttpError(404, 'Not found');
     if (a.scan_status === 'infected') throw new HttpError(403, 'Blocked');
+    // Authorisation has passed. Fetch the bytes from wherever THIS file actually lives (a legacy local file stays reachable after the switch to R2).
+    let obj;
+    try { obj = await storeFor(a.storage as StorageKind).get(a.stored_name); }
+    catch (e) { console.error('[storage] download failed for asset', a.id, e instanceof StorageError ? e.message : ''); throw new HttpError(503, 'File storage is temporarily unavailable. Please try again shortly.'); }
+    if (!obj) { console.error('[storage] object missing for asset', a.id, `(storage=${a.storage})`); throw new HttpError(404, 'This file is not available. Please contact the studio.'); }
     res.setHeader('Content-Type', 'application/octet-stream'); // never let the browser render user uploads inline
-    res.setHeader('Content-Disposition', `attachment; filename="${a.original_name.replace(/"/g, '')}"`);
+    res.setHeader('Content-Disposition', `attachment; filename="${a.original_name.replace(/["\r\n]/g, '')}"`);
     res.setHeader('X-Content-Type-Options', 'nosniff'); res.setHeader('Cache-Control', 'private, no-store');
-    res.sendFile(path.join(config.uploadDir, a.stored_name));
+    if (obj.size !== null) res.setHeader('Content-Length', String(obj.size));
+    pipeline(obj.body, res, (err) => { if (err) { console.error('[storage] stream interrupted for asset', a.id); res.destroy(); } });
   });
 
   // ── Clarifications
@@ -159,7 +242,7 @@ export function clientRoutes(db: Db) {
       if (allDone) await notifyAdmins(q, 'clarification', `Clarifications answered — ${c.ref}`, undefined, `/admin/enquiries/${c.enquiry_id}`);
     });
     // Reassess once all open questions are answered. Historical assessments are preserved (new version).
-    if (allDone) void runAssessment(db, c.enquiry_id, null).catch((err) => console.error('[reassess]', err));
+    if (allDone) trackBackground(runAssessment(db, c.enquiry_id, null, { trigger: 'clarification' }).catch(async (err) => { console.error('[reassess]', err); await notifyAdmins(db, 'ops', `Automatic re-assessment failed — ${c.ref}`, 'Open the enquiry and use "Re-run assessment".', `/admin/enquiries/${c.enquiry_id}`).catch(() => {}); }));
     res.json({ ok: true, allAnswered: allDone });
   });
 
@@ -175,7 +258,8 @@ export function clientRoutes(db: Db) {
         db.one('select accepted_at, typed_name, quotation_version, content_hash from acceptances where quotation_id = $1', [q.id]),
         db.query('select id, kind, amount_kobo, status, reference, paid_at, receipt_no from payments where quotation_id = $1 order by created_at', [q.id]),
       ]);
-      const { assessment_id: _a, created_by: _c, approved_by: _p, effort_days: _eff, ...pub } = q; // internal effort is never exposed to clients
+      // Explicit allow-list: internal columns (assessment link, effort, internal `notes`, authorship) can never reach a customer, including columns added later.
+      const pub = Object.fromEntries(CLIENT_QUOTATION_FIELDS.map((k) => [k, q[k] ?? null]));
       out.push({ ...pub, lines, agreement, acceptance, payments });
     }
     // First view moves the enquiry to "awaiting acceptance".
@@ -240,7 +324,7 @@ export function clientRoutes(db: Db) {
 
   // Development-only stand-in for the provider. Disabled unless PAYMENT_MODE=mock AND not production.
   r.post('/payments/mock-confirm', async (req, res) => {
-    if (cfg.paymentMode !== 'mock' || cfg.isProd) throw new HttpError(404, 'Not found');
+    if (!cfg.mockPaymentsAllowed) throw new HttpError(404, 'Not found');
     const { reference } = parse(z.object({ reference: z.string().max(100) }), req.body);
     const p = await db.one<any>('select p.*, e.user_id from payments p join enquiries e on e.id = p.enquiry_id where p.reference = $1', [reference]);
     if (!p || p.user_id !== req.user!.id) throw new HttpError(404, 'Not found');

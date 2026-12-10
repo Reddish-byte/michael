@@ -59,3 +59,17 @@ export function analyseScopeChange(text: string, confirmedKeys: Set<string>, cat
   res.estimated_additional_effort_days = Math.round(res.estimated_additional_effort_days * 10) / 10;
   return res;
 }
+
+/**
+ * What a CUSTOMER may see of a revision request's analysis — an explicit allow-list, applied on the server.
+ * The full analysis (catalogue keys, price and effort estimates, internal notes, the detection method) is administrator-only: it reveals
+ * how the studio prices work before any quotation exists. Only the human-readable labels of what the customer themselves asked for,
+ * and the page count, are returned. Anything not named here is dropped, including any field added to the analysis in the future.
+ */
+export function customerRevisionAnalysis(a: any) {
+  const labels = (xs: unknown) => (Array.isArray(xs) ? xs.map((x: any) => ({ label: typeof x?.label === 'string' ? x.label.slice(0, 200) : '' })).filter((x) => x.label) : []);
+  return { new_features: labels(a?.new_features), modified: labels(a?.modified), removed: labels(a?.removed), extra_pages: Number.isInteger(a?.extra_pages) && a.extra_pages > 0 ? Math.min(a.extra_pages, 1000) : 0 };
+}
+export function customerRevision(rv: any) {
+  return { id: rv.id, description: rv.description, classification: rv.classification, status: rv.status, change_quotation_id: rv.change_quotation_id ?? null, created_at: rv.created_at, analysis: customerRevisionAnalysis(rv.analysis) };
+}

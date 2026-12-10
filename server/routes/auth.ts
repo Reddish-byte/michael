@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { config } from '../config';
 import type { Db } from '../lib/db';
 import { clearSessionCookie, createSession, hmac, otpCode, randomToken, rateLimit, requireAuth, safeEqual } from '../lib/security';
-import { sendMail } from '../lib/mail';
+import { enqueueMail, sendAuthEmail } from '../lib/mail';
 import { audit } from '../lib/audit';
 import { parse, HttpError } from '../lib/http';
 
@@ -12,7 +12,9 @@ const email = z.string().trim().toLowerCase().email().max(200);
 async function upsertUser(db: Db, e: string, extra: { name?: string | null; google_sub?: string | null } = {}) {
   const role = config.adminEmails.includes(e) ? 'admin' : 'client';
   let u = await db.one<any>('select * from users where lower(email) = $1', [e]);
+  let created = false;
   if (!u) {
+    created = true;
     u = await db.one<any>('insert into users (email, name, role, google_sub) values ($1,$2,$3,$4) returning *', [e, extra.name ?? null, role, extra.google_sub ?? null]);
     await db.query('insert into client_profiles (user_id) values ($1) on conflict do nothing', [u.id]);
   } else {
@@ -21,27 +23,33 @@ async function upsertUser(db: Db, e: string, extra: { name?: string | null; goog
     u = await db.one<any>('select * from users where id = $1', [u.id]);
   }
   await db.query('insert into client_profiles (user_id) values ($1) on conflict do nothing', [u.id]);
-  return u;
+  return { ...u, created };
 }
-
-/** Test harnesses (many sign-ins from one IP) can scale the auth limits; production leaves this unset (= 1). */
-const K = Math.max(1, Number(process.env.AUTH_RATE_LIMIT_MULTIPLIER ?? 1) || 1);
 
 export function authRoutes(db: Db) {
   const r = Router();
+  // Test harnesses (many sign-ins from one IP) may scale the auth limits outside production. config.rateLimitMultiplier is ALWAYS 1 in production.
+  const K = config.rateLimitMultiplier;
 
   r.post('/request', rateLimit('auth-ip', 10 * K, 10 * 60_000), async (req, res) => {
     const { email: e } = parse(z.object({ email }), req.body);
     const perEmail = await db.one<{ c: number }>(`select count(*)::int as c from auth_codes where lower(email) = $1 and created_at > now() - interval '10 minutes'`, [e]);
     if (perEmail && perEmail.c >= 4) throw new HttpError(429, 'Too many codes requested. Try again in a few minutes.');
+    // One live code per address: asking for a new one retires every earlier unused code AND link, so an old email can never be replayed.
+    await db.query(`update auth_codes set consumed_at = now() where lower(email) = $1 and consumed_at is null`, [e]);
     const code = otpCode(); const link = randomToken(24);
+    // Only HMAC hashes are stored (never the code or link themselves); the plaintext exists only in this request and the email.
     await db.query(`insert into auth_codes (email, code_hash, link_hash, expires_at) values ($1,$2,$3, now() + interval '10 minutes')`, [e, hmac(`${e}:${code}`), hmac(link)]);
     const url = `${config.appUrl}/auth/verify?token=${link}`;
-    await sendMail(db, e, 'Your sign-in code', `Your sign-in code is ${code}. It expires in 10 minutes.\n\nOr open this one-time link:\n${url}\n\nIf you did not request this, ignore this email.`);
-    // Local development only: no mail provider configured, so surface the code to make the app testable.
-    // Only ever revealed to a loopback caller, so a mis-set NODE_ENV on a public host cannot leak sign-in codes.
-    const loopback = /^(::1|127\.0\.0\.1|::ffff:127\.0\.0\.1)$/.test(req.ip ?? '');
-    const dev = !config.isProd && !config.resendKey && loopback ? { code, link: url } : undefined;
+    // Sent inline and NOT persisted: the outbox row records delivery metadata only. Identical behaviour for every address (no account-existence signal).
+    const sent = await sendAuthEmail(db, e, 'Your sign-in code', `Your sign-in code is ${code}. It expires in 10 minutes.\n\nOr open this one-time link:\n${url}\n\nIf you did not request this, ignore this email.`);
+    // Local development only. Every condition must hold: DEV_REVEAL=true was set explicitly, the server is NOT in production
+    // (config.devReveal is false there, always), no real mail provider is configured, and the TCP peer is this machine.
+    // The peer address comes from the socket, NOT from req.ip, so a spoofed X-Forwarded-For header can never fake "loopback".
+    const loopback = /^(::1|127\.0\.0\.1|::ffff:127\.0\.0\.1)$/.test(req.socket.remoteAddress ?? '');
+    const dev = config.devReveal && !config.resendKey && loopback ? { code, link: url } : undefined;
+    // Never claim a code is on its way when it is not. (A development reveal counts as delivery.)
+    if (!sent.ok && !dev) throw new HttpError(503, 'We could not send your sign-in email right now. Please try again in a moment.');
     res.json({ ok: true, dev });
   });
 
@@ -49,11 +57,16 @@ export function authRoutes(db: Db) {
     const u = await upsertUser(db, e, extra);
     await createSession(db, u.id, req, res);
     await audit(db, { id: u.id, email: u.email, name: u.name, role: u.role }, 'auth.login', 'user', u.id);
+    if (u.created && u.role !== 'admin') // account-related email: queued (durable, retryable), once per account
+      await enqueueMail(db, { to: u.email, subject: 'Welcome to Creston', body: `Your Creston account is ready.\n\nFrom your private portal you can describe your project, upload assets, review your quotation and agreement, and follow progress:\n${config.appUrl}/app\n\nIf you did not create this account, you can ignore this message.\n\n— Creston`, kind: 'client', dedupeKey: `welcome:${u.id}` });
     res.json({ user: { id: u.id, email: u.email, name: u.name, role: u.role } });
   };
 
   r.post('/verify', rateLimit('verify-ip', 20 * K, 10 * 60_000), async (req, res) => {
     const { email: e, code } = parse(z.object({ email, code: z.string().regex(/^\d{6}$/) }), req.body);
+    // Across ALL codes for this address (requesting fresh codes does not reset the budget): at most 10 wrong guesses per 15 minutes.
+    const recent = await db.one<{ n: number }>(`select coalesce(sum(attempts),0)::int as n from auth_codes where lower(email) = $1 and created_at > now() - interval '15 minutes'`, [e]);
+    if (recent && recent.n >= 10) throw new HttpError(429, 'Too many incorrect attempts. Please wait a few minutes, then request a new code.');
     const row = await db.one<any>(`select * from auth_codes where lower(email) = $1 and consumed_at is null and expires_at > now() order by created_at desc limit 1`, [e]);
     if (!row || row.attempts >= 5) throw new HttpError(401, 'Code expired or too many attempts. Request a new one.');
     if (!safeEqual(row.code_hash, hmac(`${e}:${code}`))) {
@@ -94,9 +107,9 @@ export function authRoutes(db: Db) {
 export function meRoutes(db: Db) {
   const r = Router();
   r.get('/', async (req, res) => {
-    if (!req.user) return res.json({ user: null, config: { google: config.googleClientId || null, mockPayments: config.paymentMode === 'mock' && !config.isProd } });
+    if (!req.user) return res.json({ user: null, config: { google: config.googleClientId || null, mockPayments: config.mockPaymentsAllowed } });
     const profile = await db.one('select business, phone, country, welcome_seen_at from client_profiles where user_id = $1', [req.user.id]);
-    res.json({ user: req.user, profile, config: { google: config.googleClientId || null, mockPayments: config.paymentMode === 'mock' && !config.isProd } });
+    res.json({ user: req.user, profile, config: { google: config.googleClientId || null, mockPayments: config.mockPaymentsAllowed } });
   });
   r.patch('/', requireAuth, async (req, res) => {
     const b = parse(z.object({ name: z.string().trim().max(120).optional(), business: z.string().trim().max(160).optional(), phone: z.string().trim().max(40).optional() }), req.body);

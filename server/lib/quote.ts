@@ -85,7 +85,7 @@ export async function createDraftFromAssessment(db: Db, enquiryId: string, actor
   });
 }
 
-export async function updateDraft(db: Db, quoteId: string, patch: { title?: string; description?: string; scope?: string[]; deliverables?: string[]; milestones?: any[]; timeline_weeks?: number; notes?: string; discount_kobo?: number; deposit_pct?: number; lines?: LineInput[] }, actor: AuthUser) {
+export async function updateDraft(db: Db, quoteId: string, patch: { title?: string; description?: string; scope?: string[]; deliverables?: string[]; milestones?: any[]; timeline_weeks?: number; notes?: string; client_notes?: string; discount_kobo?: number; deposit_pct?: number; lines?: LineInput[] }, actor: AuthUser) {
   return db.tx(async (q) => {
     const cur = await q.one<any>('select * from quotations where id = $1 for update', [quoteId]);
     if (!cur) throw Object.assign(new Error('Not found'), { status: 404 });
@@ -103,10 +103,11 @@ export async function updateDraft(db: Db, quoteId: string, patch: { title?: stri
     const effort = lines.reduce((a, l) => a + (l.effort_days ?? 0), 0);
     await q.query(
       `update quotations set title=$2, description=$3, scope=$4::jsonb, deliverables=$5::jsonb, milestones=$6::jsonb, timeline_weeks=$7, notes=$8,
-         subtotal_kobo=$9, discount_kobo=$10, total_kobo=$11, deposit_pct=$12, deposit_kobo=$13, balance_kobo=$14, effort_days=$15 where id=$1`,
+         subtotal_kobo=$9, discount_kobo=$10, total_kobo=$11, deposit_pct=$12, deposit_kobo=$13, balance_kobo=$14, effort_days=$15, client_notes=$16 where id=$1`,
       [quoteId, patch.title ?? cur.title, patch.description ?? cur.description, JSON.stringify(patch.scope ?? cur.scope), JSON.stringify(patch.deliverables ?? cur.deliverables),
         JSON.stringify(patch.milestones ?? cur.milestones), patch.timeline_weeks ?? cur.timeline_weeks, patch.notes ?? cur.notes,
-        t.subtotal_kobo, t.discount_kobo, t.total_kobo, t.deposit_pct, t.deposit_kobo, t.balance_kobo, patch.lines ? Math.round(effort * 10) / 10 : cur.effort_days]);
+        t.subtotal_kobo, t.discount_kobo, t.total_kobo, t.deposit_pct, t.deposit_kobo, t.balance_kobo, patch.lines ? Math.round(effort * 10) / 10 : cur.effort_days,
+        patch.client_notes !== undefined ? (patch.client_notes.trim() || null) : cur.client_notes]); // '' clears the customer-visible note
     await audit(q, actor, 'quotation.edit', 'quotation', quoteId, { total: t.total_kobo });
     return t;
   });

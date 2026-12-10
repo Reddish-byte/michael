@@ -45,6 +45,34 @@ Paystack's docs site could not be fetched automatically while this was built. Th
 (HMAC-SHA512 over `timestamp.rawBody`, keyed with the `whsec_` secret, ±300 s) was implemented from the documentation excerpts available,
 and each `v1` value is searched for a 128-hex-character signature so key-id prefixes don't matter. Step 3 above is the proof.
 
+## 3b. Controlled end-to-end verification (the ten questions)
+Nothing in this procedure can be done by the developer on your behalf: it needs your Paystack **test** keys, a **public HTTPS** staging
+URL and your Paystack dashboard. The app records evidence as it happens; you read it back from one admin-only, read-only page:
+
+`GET /api/admin/payments/sandbox-report` (signed in as admin; add `?reference=PAY-…` for one payment).
+Each check is **true** (evidence recorded), **false** (evidence contradicts) or **null** (not demonstrated yet). It cannot create or change
+anything, so it cannot fabricate a pass. A payment is only "complete" when all ten are true.
+
+| # | Question | How you demonstrate it |
+|---|---|---|
+| 1 | A quotation can be accepted | Client accepts the issued quotation and agreement |
+| 2 | The deposit is exactly 70% | The quotation shows deposit = floor(total × 70%); the report compares it with the payment |
+| 3 | Checkout is initialised with Paystack | Click **Pay deposit**; the browser must land on `checkout.paystack.com` (the report refuses any other host) |
+| 4 | A sandbox transaction completes | Pay with an official Paystack **test** card/bank |
+| 5 | The server verifies it independently | Automatic: the app calls Paystack's verify API before marking anything paid |
+| 6 | The webhook signature is valid on a real event | Set the webhook URL (§2). The report shows `schemes seen: v1`. If it shows rejections instead, see the checklist above — do not guess |
+| 7 | Payment ↔ correct quotation and amount | Automatic; the report compares metadata, quotation and ledger amount |
+| 8 | Duplicate delivery does not settle twice | In the Paystack dashboard open the transaction's webhook log and **resend** the event; the report then shows the duplicate absorbed |
+| 9 | Payment, quotation and project update | Automatic: payment `paid` + receipt, enquiry `deposit_paid`, project created |
+| 10 | Notifications are queued | Automatic: one client receipt + administrator alerts appear in Admin → Outbox (they are *queued*; they only become *delivered* once Resend accepts them) |
+
+**What to configure (once):** in Paystack (Test mode) → Settings → API Keys & Webhooks: copy the **test** secret key and the webhook signing
+secret into your server's environment as `PAYSTACK_SECRET_KEY` and `PAYSTACK_WEBHOOK_SECRET` (never in chat or Git), and set the webhook URL
+to `https://<your-staging-domain>/api/payments/webhook`. Keep `PAYMENT_MODE=paystack`; live keys are refused.
+
+**Status today:** the whole flow is integration-tested against a *local fake* of Paystack. A real sandbox transaction has **not** been run,
+so steps 3, 4 and 6 are unproven against the real provider until you do this.
+
 ## 4. What is protected
 Server-held amounts; provider verification of every settlement (reference, status, amount, currency); signed + timestamped webhooks
 stored durably before acknowledgement and retried on failure; one open checkout per quotation+kind; failed/abandoned states; money for

@@ -9,6 +9,8 @@ process.env.ADMIN_EMAILS = 'admin@test.dev';
 process.env.PAYMENT_MODE = 'mock';
 process.env.PAYSTACK_SECRET_KEY = 'sk_test_secret';
 process.env.PAYSTACK_WEBHOOK_SECRET = 'whsec' + '_test_secret_for_flow';
+delete process.env.RESEND_API_KEY;
+process.env.DEV_REVEAL = 'true';
 process.env.UPLOAD_DIR = path.join(os.tmpdir(), 'creston-test-uploads-' + process.pid);
 process.env.ANTHROPIC_API_KEY = '';
 
@@ -303,7 +305,7 @@ describe('project portal', () => {
     const f = new FormData(); f.append('file', new Blob([Buffer.from('plain text brief')]), 'brief.txt'); f.append('kind', 'message');
     expect((await A('POST', `/api/projects/${projectId}/assets`, f)).status).toBe(201);
     expect((await A('POST', `/api/projects/${projectId}/revisions`, { description: 'Please add WhatsApp integration and 2 new pages for the brand story' })).status).toBe(201);
-    const rv = (await A('GET', `/api/projects/${projectId}`)).json.revisions[0];
+    const rv = (await ADMIN('GET', `/api/projects/${projectId}`)).json.revisions[0];
     expect(rv.classification).toBe('scope_change'); expect(rv.analysis.new_features.some((x: any) => x.key === 'int_whatsapp')).toBe(true);
     expect((await A('POST', `/api/projects/revisions/${rv.id}/change-quote`)).status).toBe(403);
     const cq = await ADMIN('POST', `/api/projects/revisions/${rv.id}/change-quote`); expect(cq.status).toBe(201);

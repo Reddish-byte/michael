@@ -53,4 +53,4 @@ Sign in at `/auth` with the email in `ADMIN_EMAILS` → you land in the **Comman
 - Enable *reduce motion* in your OS → the portfolio renders instantly with no tracing animation.
 
 ## D. Using real services
-`PAYMENT_MODE=paystack` + `PAYSTACK_SECRET_KEY=sk_test_…`; expose the API (e.g. a tunnel) and set Paystack’s webhook to `https://<host>/api/payments/webhook`. Add `RESEND_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_CLIENT_ID` as needed (see README).
+`PAYMENT_MODE=paystack` + `PAYSTACK_SECRET_KEY=sk_test_…`; expose the API (e.g. a tunnel) and set Paystack’s webhook to `https://<host>/api/payments/webhook`. Add `RESEND_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_CLIENT_ID` as needed (see README).
