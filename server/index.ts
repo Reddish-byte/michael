@@ -16,7 +16,11 @@ try {
   console.error(`\n[startup] REFUSING TO START: ${e?.message ?? e}\n`);
   process.exit(1);
 }
-const db = await openDb();
+// A database that cannot be reached or is unsuitable (too old, missing privileges) stops startup with one clear line — never a half-applied schema.
+const db = await openDb().catch((e: any) => {
+  console.error(`\n[startup] REFUSING TO START: database: ${String(e?.message ?? e).slice(0, 300)}\n`);
+  process.exit(1);
+});
 await seed(db);
 const admins = await provisionAdmins(db); // ADMIN_EMAILS → real admin accounts (audited); removed admins are demoted and signed out
 if (admins.created.length || admins.promoted.length || admins.demoted.length || admins.invalid.length)

@@ -35,7 +35,7 @@ Nothing here has been run on a real Render account yet — see *What is verified
 | `NODE_ENV` | exactly `production` (set it explicitly) |
 | `SESSION_SECRET` | 32+ random characters: `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"` |
 | `APP_URL` | the public site, `https://your-domain` (no path, no trailing slash, not localhost/IP) |
-| `DATABASE_URL` | the Postgres connection string (a remote database; localhost and `sslmode=disable` are refused) |
+| `DATABASE_URL` | the Postgres connection string (PostgreSQL 13+; a remote database on Render — localhost is refused unless `DATABASE_ALLOW_LOCAL=true`, and `sslmode=disable` is refused for remote servers) |
 | `ADMIN_EMAILS` | comma-separated real administrator mailboxes (placeholders such as `you@example.com` are refused) |
 | `RESEND_API_KEY`, `MAIL_FROM` | Resend key; sender on your **verified** domain (never `resend.dev`) |
 | `STORAGE_DRIVER` | `r2` |

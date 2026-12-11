@@ -78,6 +78,8 @@ How it behaves:
 ## 4. All new settings
 | Variable | Needed in production | Notes |
 |---|---|---|
+| `DATABASE_ALLOW_LOCAL` | **yes on cPanel** | `true` allows a PostgreSQL server on the same machine (localhost or a Unix socket); refused otherwise. PostgreSQL 13+ required — see `docs/TRUEHOST_DEPLOYMENT.md` §2 |
+| `DATABASE_POOL_MAX` | no | connections per app process, 1–50, default 10; use about 4 on shared hosting |
 | `STORAGE_DRIVER` | **yes (`r2`)** | `local` only in development |
 | `R2_ACCOUNT_ID` (or `R2_ENDPOINT`) | yes | `R2_ENDPOINT` must be `https://…`; only for other S3-compatible services |
 | `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET` | yes | token limited to the one bucket |

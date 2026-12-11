@@ -42,6 +42,8 @@ export const config = {
   get trustProxyHops() { const n = Number(process.env.TRUST_PROXY_HOPS ?? 1); return Number.isInteger(n) && n >= 0 && n <= 5 ? n : 1; },
   adminEmails: (env.ADMIN_EMAILS ?? '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean),
   get databaseUrl() { return process.env.DATABASE_URL ?? ''; },
+  /** Connections each app process may hold open. Shared hosting often limits connections per account: keep processes × this below that limit. */
+  get databasePoolMax() { const n = Number(process.env.DATABASE_POOL_MAX); return Number.isInteger(n) && n >= 1 && n <= 50 ? n : 10; },
   pgliteDir: env.PGLITE_DIR ?? path.resolve('data/pgdata'),
   resendKey: env.RESEND_API_KEY ?? '',
   /** Sender. Development default is Resend's sandbox address, which can only reach the Resend account owner — production must set a verified domain. */
@@ -141,16 +143,30 @@ export function appUrlProblem(raw: string | undefined): string | null {
   return null;
 }
 
-/** DATABASE_URL must be a remote Postgres URL. The embedded development database is never acceptable in production. */
-export function databaseUrlProblem(raw: string | undefined): string | null {
+/**
+ * DATABASE_URL must point at a real PostgreSQL server. The embedded development database (PGlite) is refused separately: it is used
+ * only when DATABASE_URL is empty, which production never allows, and openDb() refuses it outside development/test as well.
+ *
+ * A server on THIS machine (localhost, 127.x, ::1 or a Unix socket) is accepted only with the explicit DATABASE_ALLOW_LOCAL=true. That is
+ * the normal set-up on cPanel hosting, where the account's PostgreSQL runs on the same server; elsewhere (containers, platforms with
+ * throw-away disks) a local database is usually a copied development URL or data that disappears on redeploy, so it stays refused by default.
+ * The host checked is the one the driver will actually use: a `?host=` parameter overrides the host in the URL.
+ */
+export function databaseUrlProblem(raw: string | undefined, allowLocal = false): string | null {
   if (!raw) return 'DATABASE_URL is not set (production never uses the embedded development database)';
   let u: URL;
-  try { u = new URL(raw); } catch { return 'DATABASE_URL is not a valid connection URL'; }
+  try { u = new URL(raw); } catch { return 'DATABASE_URL is not a valid connection URL (special characters in the password must be URL-encoded)'; }
   if (u.protocol !== 'postgres:' && u.protocol !== 'postgresql:') return 'DATABASE_URL must start with postgres:// or postgresql://';
-  const h = u.hostname.toLowerCase();
+  const hostParam = u.searchParams.get('host');
+  const h = (hostParam ?? u.hostname).toLowerCase();
   if (!h) return 'DATABASE_URL has no host';
-  if (h === 'localhost' || h === '0.0.0.0' || h === '[::1]' || h === '::1' || /^127\./.test(h)) return 'DATABASE_URL points at this machine (localhost) — production needs the managed database';
-  if ((u.searchParams.get('sslmode') ?? '').toLowerCase() === 'disable') return 'DATABASE_URL disables TLS (sslmode=disable)';
+  if (h === '0.0.0.0' || h === '[::]' || h === '::') return 'DATABASE_URL host 0.0.0.0/:: is a listening address, not a server to connect to';
+  const socket = h.startsWith('/');
+  const local = socket || h === 'localhost' || h === '[::1]' || h === '::1' || /^127\./.test(h);
+  if (hostParam !== null && !socket && !local) return 'DATABASE_URL: the ?host= parameter may only name a local Unix socket directory or localhost';
+  if (local && !allowLocal) return 'DATABASE_URL points at this machine (localhost or a local socket). If PostgreSQL really runs on this server (e.g. cPanel hosting), set DATABASE_ALLOW_LOCAL=true';
+  // TLS protects traffic between machines; a connection that never leaves this server may run without it.
+  if (!local && (u.searchParams.get('sslmode') ?? '').toLowerCase() === 'disable') return 'DATABASE_URL disables TLS (sslmode=disable) for a remote database';
   return null;
 }
 
@@ -214,7 +230,9 @@ export function productionConfigProblems(e: NodeJS.ProcessEnv = process.env): st
   const add = (x: string | null) => { if (x) p.push(x); };
   if (e.NODE_ENV !== 'production') p.push(`NODE_ENV must be exactly "production" on a deployed server (it is ${e.NODE_ENV ? `"${e.NODE_ENV}"` : 'not set'}); use NODE_ENV=development only for local work`);
   add(sessionSecretProblem(e.SESSION_SECRET));
-  add(databaseUrlProblem(e.DATABASE_URL));
+  if (e.DATABASE_ALLOW_LOCAL && e.DATABASE_ALLOW_LOCAL.trim() && !isSwitchValue(e.DATABASE_ALLOW_LOCAL)) p.push('DATABASE_ALLOW_LOCAL must be true or false');
+  add(databaseUrlProblem(e.DATABASE_URL, parseSwitch(e.DATABASE_ALLOW_LOCAL, false)));
+  if (e.DATABASE_POOL_MAX !== undefined && e.DATABASE_POOL_MAX !== '' && !(Number.isInteger(Number(e.DATABASE_POOL_MAX)) && Number(e.DATABASE_POOL_MAX) >= 1 && Number(e.DATABASE_POOL_MAX) <= 50)) p.push('DATABASE_POOL_MAX must be a whole number from 1 to 50');
   add(appUrlProblem(e.APP_URL));
   const mode = e.PAYMENT_MODE ?? 'paystack';
   if (mode === 'mock') p.push('PAYMENT_MODE=mock is forbidden in production');

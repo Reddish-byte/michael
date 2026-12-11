@@ -370,3 +370,15 @@ describe('email notifications across the lifecycle', () => {
     expect(out.every((m) => m.delivered === false && m.status === 'queued')).toBe(true);       // queued is never reported as delivered
   });
 });
+
+// ═════════════════════════════ hosting diagnostics (used to set TRUST_PROXY_HOPS on a new host such as cPanel/Passenger)
+describe('admin request-info diagnostic', () => {
+  it('shows an administrator what the app sees about the request origin; clients and visitors are refused', async () => {
+    const r = await ADMIN('GET', '/api/admin/hosting/request-info');
+    expect(r.status).toBe(200);
+    expect(r.json).toMatchObject({ trust_proxy_hops: 1, forwarded_for: [] });
+    expect(r.json.ip).toMatch(/127\.0\.0\.1|::1/); expect(r.json.ok).toBe(false); // a loopback address is NOT a real client address
+    expect((await A('GET', '/api/admin/hosting/request-info')).status).toBe(403);
+    expect((await ANON('GET', '/api/admin/hosting/request-info')).status).toBe(401);
+  });
+});

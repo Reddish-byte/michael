@@ -272,6 +272,22 @@ export function adminRoutes(db: Db) {
   });
 
   /**
+   * What THIS app sees about the request's origin, to set TRUST_PROXY_HOPS on a new host (e.g. cPanel/Passenger, where the app may sit behind
+   * Apache/LiteSpeed and Passenger, and may receive requests over a Unix socket). Read-only, administrators only; it shows the administrator's own
+   * request. `ip` must be the administrator's real public address: if it is empty, or an internal address, adjust TRUST_PROXY_HOPS.
+   */
+  r.get('/hosting/request-info', (req, res) => {
+    const xff = String(req.headers['x-forwarded-for'] ?? '').split(',').map((s) => s.trim()).filter(Boolean).slice(0, 8);
+    res.json({
+      ip: req.ip ?? null,                                   // what rate limits, sessions and signed agreements record
+      socket_address: req.socket.remoteAddress ?? null,     // the direct peer (empty for a Unix socket)
+      forwarded_for: xff,                                   // the X-Forwarded-For chain as received (client first, nearest proxy last)
+      trust_proxy_hops: config.trustProxyHops,
+      ok: !!req.ip && !/^(127\.|::1$|::ffff:127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(req.ip),
+    });
+  });
+
+  /**
    * Sandbox verification report. Reads ONLY what the system recorded about real payments and answers, per payment, the ten questions
    * of docs/PAYSTACK_SANDBOX.md §5. A check is true (evidence exists), false (evidence contradicts), or null (not demonstrated yet).
    * It cannot create or alter anything, so it cannot fabricate a pass.

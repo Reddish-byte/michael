@@ -133,6 +133,55 @@ describe('production configuration guard', () => {
     expect(productionConfigProblems(without('DATABASE_URL')).some((x) => x.includes('DATABASE_URL'))).toBe(true);
   });
 
+  it('a PostgreSQL server on THIS machine (cPanel hosting) is accepted only with the explicit DATABASE_ALLOW_LOCAL=true', () => {
+    const LOCAL = ['postgres://u:p@localhost/acct_creston', 'postgresql://u:p@127.0.0.1:5432/acct_creston', 'postgres://u:p@[::1]/db',
+      'postgresql://u:p@localhost/acct_creston?host=/var/run/postgresql', 'postgresql://u:p@localhost:5432/acct_creston?sslmode=disable'];
+    for (const url of LOCAL) {
+      expect(databaseUrlProblem(url), url).toMatch(/DATABASE_ALLOW_LOCAL=true/);   // default: still refused, with the way out named
+      expect(databaseUrlProblem(url, true), url).toBeNull();                         // opted in: accepted (TLS is optional on the same machine)
+    }
+    expect(productionConfigProblems({ ...GOOD, DATABASE_URL: LOCAL[0], DATABASE_ALLOW_LOCAL: 'true' })).toEqual([]);
+    expect(productionConfigProblems({ ...GOOD, DATABASE_URL: LOCAL[0] }).some((x) => x.includes('DATABASE_ALLOW_LOCAL=true'))).toBe(true);
+    expect(productionConfigProblems({ ...GOOD, DATABASE_URL: LOCAL[0], DATABASE_ALLOW_LOCAL: 'false' }).some((x) => x.includes('DATABASE_URL'))).toBe(true);
+    expect(productionConfigProblems({ ...GOOD, DATABASE_URL: LOCAL[0], DATABASE_ALLOW_LOCAL: 'maybe' }).some((x) => x.includes('DATABASE_ALLOW_LOCAL must be true or false'))).toBe(true);
+  });
+
+  it('the opt-in widens nothing else: still PostgreSQL only, no listening addresses, TLS still required for remote servers, and ?host= cannot hide the real host', () => {
+    for (const bad of ['mysql://u:p@localhost/x', 'postgres://u:p@0.0.0.0/db', 'postgres://u:p@[::]/db', 'not a url',
+      'postgres://u:p@db.example.com/db?sslmode=disable',                 // remote without TLS
+      'postgres://u:p@localhost/db?host=db.attacker.example',              // ?host= pointing elsewhere
+      'postgres://u:p@db.example.com/db?host=other.example.net'])
+      expect(databaseUrlProblem(bad, true), bad).not.toBeNull();
+    // the driver connects to ?host=, so a "remote-looking" URL that really points at this machine counts as local
+    expect(databaseUrlProblem('postgres://u:p@db.example.com/db?host=localhost')).toMatch(/DATABASE_ALLOW_LOCAL/);
+    expect(databaseUrlProblem(DB_URL, true)).toBeNull(); // a remote managed database is unaffected by the switch
+    // an unencoded special character in the password produces a helpful message, never the password itself
+    const m = databaseUrlProblem('postgres://u:pa ss#word@localhost/db', true); expect(m).toMatch(/URL-encoded/); expect(m).not.toContain('pa ss');
+  });
+
+  it('DATABASE_POOL_MAX is validated (1–50) and defaults to 10', () => {
+    for (const ok of ['1', '5', '50']) expect(productionConfigProblems({ ...GOOD, DATABASE_POOL_MAX: ok }), ok).toEqual([]);
+    for (const bad of ['0', '51', '2.5', 'ten']) expect(productionConfigProblems({ ...GOOD, DATABASE_POOL_MAX: bad }).some((x) => x.includes('DATABASE_POOL_MAX')), bad).toBe(true);
+    const was = process.env.DATABASE_POOL_MAX;
+    try { delete process.env.DATABASE_POOL_MAX; expect(config.databasePoolMax).toBe(10); process.env.DATABASE_POOL_MAX = '4'; expect(config.databasePoolMax).toBe(4); process.env.DATABASE_POOL_MAX = 'x'; expect(config.databasePoolMax).toBe(10); }
+    finally { if (was === undefined) delete process.env.DATABASE_POOL_MAX; else process.env.DATABASE_POOL_MAX = was; }
+  });
+
+  it('the database server is checked before any schema change: PostgreSQL 13+ and permission to create tables', async () => {
+    const { databaseServerProblem } = await import('../server/lib/db');
+    const ok = { versionNum: 130023, version: '13.23', schema: 'public', canCreate: true, user: 'acct_app' };
+    expect(databaseServerProblem(ok)).toBeNull();
+    expect(databaseServerProblem({ ...ok, versionNum: 160004, version: '16.4' })).toBeNull();
+    expect(databaseServerProblem({ ...ok, versionNum: 100023, version: '10.23' })).toMatch(/PostgreSQL 10\.23 is too old: Creston needs PostgreSQL 13 or newer/);
+    expect(databaseServerProblem({ ...ok, versionNum: 120020, version: '12.20' })).toMatch(/too old/);
+    expect(databaseServerProblem({ ...ok, versionNum: NaN, version: '?' })).toMatch(/too old/); // unreadable version: fail closed
+    expect(databaseServerProblem({ ...ok, canCreate: false })).toMatch(/cannot create tables in schema "public".*GRANT CREATE ON SCHEMA public TO "acct_app"/);
+    expect(databaseServerProblem({ ...ok, schema: null })).toMatch(/no usable schema/);
+    expect(databaseServerProblem({ ...ok, tablesOwner: 'acct_app', ownsTables: true })).toBeNull();
+    expect(databaseServerProblem({ ...ok, tablesOwner: null, ownsTables: true })).toBeNull(); // fresh database
+    expect(databaseServerProblem({ ...ok, tablesOwner: 'acct_owner', ownsTables: false })).toMatch(/belong to the database user "acct_owner", but the app connected as "acct_app"/);
+  });
+
   it('refuses mock payments and every development-only switch in production', () => {
     expect(productionConfigProblems({ ...GOOD, PAYMENT_MODE: 'mock' }).some((x) => /mock.*forbidden/.test(x))).toBe(true);
     expect(productionConfigProblems({ ...GOOD, PAYMENT_MODE: 'whatever' }).some((x) => x.includes('PAYMENT_MODE'))).toBe(true);

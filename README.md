@@ -18,7 +18,7 @@ See **docs/WALKTHROUGH.md** for the complete admin + client tour.
 
 ## Stack
 React 19 · TypeScript · Vite · Three.js / React Three Fiber / Drei · GSAP + ScrollTrigger · Motion · Lenis ·
-Node/Express · Zod · PostgreSQL (embedded PGlite for dev, any Postgres via `DATABASE_URL` — Supabase works) · Paystack · Google Gemini API (server-side).
+Node/Express · Zod · PostgreSQL 13+ (embedded PGlite for dev; in production the cPanel account's PostgreSQL, or any managed Postgres, via `DATABASE_URL`) · Paystack · Google Gemini API (server-side).
 
 ## Layout
 ```
@@ -41,8 +41,9 @@ run `npm run ai:check -- --yes` yourself once you have a key (on a paid-tier Goo
 ## Production safety (fail-closed)
 Development behaviour exists **only** when `NODE_ENV` is explicitly `development` or `test` (`npm run dev` sets it through `.env.development`,
 which `npm start` and deployed servers never read). A missing, misspelled or unknown `NODE_ENV` is treated as production, and a production
-server **refuses to start** unless: `NODE_ENV=production`; `SESSION_SECRET` is a strong random 32+ character value; `DATABASE_URL` is a remote
-Postgres URL (the embedded database is never used); `APP_URL` is a bare `https://` domain (no localhost, IP, path or credentials);
+server **refuses to start** unless: `NODE_ENV=production`; `SESSION_SECRET` is a strong random 32+ character value; `DATABASE_URL` is a PostgreSQL
+URL (the embedded database is never used; a server on the same machine, as on cPanel, needs the explicit `DATABASE_ALLOW_LOCAL=true`, and the server must be
+PostgreSQL 13+ with a user that owns Creston's tables — checked before any schema change); `APP_URL` is a bare `https://` domain (no localhost, IP, path or credentials);
 `PAYMENT_MODE` is not `mock`; and the dev-only switches `DEV_REVEAL` and `AUTH_RATE_LIMIT_MULTIPLIER` are not set. Production also sends HSTS and a
 strict Content-Security-Policy, uses a `__Host-` Secure cookie, and accepts state-changing requests only from the exact `APP_URL` origin.
 `npm start` on your own machine therefore needs `NODE_ENV=production` plus all of the above — use `npm run dev` for local work.
@@ -59,7 +60,7 @@ which does not pass shutdown signals on). **docs/RENDER_DEPLOYMENT.md** remains 
 |---|---|
 | `NODE_ENV=production`, `SESSION_SECRET` (32+ random chars), `ADMIN_EMAILS` (real, valid addresses), `APP_URL` (`https://…`), `DATABASE_URL` | server refuses to boot in production without them |
 | `RESEND_API_KEY` + `MAIL_FROM` on a **verified domain** | sign-in codes and every notification (queued, retried, honest status in Admin → Outbox) — see **docs/PRODUCTION_SETUP.md** |
-| `DATABASE_URL` (Supabase/Neon/RDS Postgres) | production database |
+| `DATABASE_URL` — PostgreSQL **13 or newer**: the Truehost cPanel database on the same server (with `DATABASE_ALLOW_LOCAL=true`), or a managed one (Neon/Supabase) | production database |
 | `PAYSTACK_SECRET_KEY` + `PAYSTACK_WEBHOOK_SECRET` + webhook URL `https://<host>/api/payments/webhook` | Paystack payments and signed webhook verification (use TEST credentials first; live keys are refused unless `ALLOW_LIVE_PAYMENTS=true`) |
 | `GEMINI_API_KEY` | optional AI second opinion on enquiries (rules engine works without it). Use a paid-tier Google AI Studio project with a spend cap; verify with `npm run ai:check -- --yes`; see **docs/AI.md** |
 | `GOOGLE_CLIENT_ID` | Google sign-in |

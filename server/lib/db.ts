@@ -37,6 +37,26 @@ const migrationFiles = () => {
 
 const schemaSql = () => fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'schema.sql'), 'utf8');
 
+/** Oldest PostgreSQL the schema supports: gen_random_uuid() is built in from 13 (older servers need the pgcrypto extension, which a hosting account usually cannot install). */
+export const MIN_POSTGRES_VERSION_NUM = 130000;
+
+export type DbServerInfo = { versionNum: number; version: string; schema: string | null; canCreate: boolean; user: string; tablesOwner?: string | null; ownsTables?: boolean };
+/**
+ * Checked before any schema change, so an unsuitable database stops startup with a clear instruction instead of failing halfway through the schema.
+ * Returns a description of the problem (no credentials), or null.
+ */
+export function databaseServerProblem(i: DbServerInfo): string | null {
+  if (!(i.versionNum >= MIN_POSTGRES_VERSION_NUM))
+    return `PostgreSQL ${i.version} is too old: Creston needs PostgreSQL 13 or newer. Ask the host for a newer PostgreSQL server, or use another PostgreSQL provider.`;
+  if (!i.schema) return `The database user "${i.user}" has no usable schema (search_path is empty or names a schema it cannot use).`;
+  if (!i.canCreate)
+    return `The database user "${i.user}" cannot create tables in schema "${i.schema}". Connect as the database's owner, or have the owner run: GRANT CREATE ON SCHEMA ${i.schema} TO "${i.user}";`;
+  // Creston updates its tables, triggers and functions at every start, which only their owner may do.
+  if (i.tablesOwner && i.ownsTables === false)
+    return `Creston's tables in schema "${i.schema}" belong to the database user "${i.tablesOwner}", but the app connected as "${i.user}". Always connect with the same user that created them (set DATABASE_URL to "${i.tablesOwner}").`;
+  return null;
+}
+
 /** Arbitrary constant identifying "Creston schema migration" for pg advisory locks. */
 const MIGRATION_LOCK_ID = 727_274_001;
 
@@ -45,7 +65,7 @@ export async function openDb(opts: { memory?: boolean } = {}): Promise<Db> {
   if (config.databaseUrl) {
     const pg = (await import('pg')).default;
     pg.types.setTypeParser(20, (v: string) => Number(v)); // int8
-    const pool = new pg.Pool({ connectionString: config.databaseUrl, max: 10, connectionTimeoutMillis: 15_000 });
+    const pool = new pg.Pool({ connectionString: config.databaseUrl, max: config.databasePoolMax, connectionTimeoutMillis: 15_000 });
     // Managed Postgres closes idle connections (maintenance, scale-to-zero). Without a listener, that 'error' event on an idle client
     // is unhandled and crashes the whole process. Log it; the pool discards the dead client and opens a new one on demand.
     pool.on('error', (e: Error) => console.error('[db] idle client error (connection will be replaced):', e.message));
@@ -65,8 +85,17 @@ export async function openDb(opts: { memory?: boolean } = {}): Promise<Db> {
     // Schema + migrations run under a session-level advisory lock so two instances booting at once (a zero-downtime deploy overlaps
     // the old and new server) cannot race on DDL. The lock is held on ONE connection for the whole run and released afterwards
     // (or automatically if that connection dies). Waits up to 60 s, then fails startup instead of hanging.
-    const lock = await pool.connect();
+    let lock: any;
+    try { lock = await pool.connect(); }
+    catch (e: any) { await pool.end().catch(() => {}); throw new Error(`Could not connect to PostgreSQL: ${String(e?.message ?? e).slice(0, 200)}`); }
+    try { // anything failing from here on closes the pool, so a caller (a script, a test) is never left with open connections
     try {
+      const info = (await lock.query(`select current_setting('server_version_num')::int as "versionNum", current_setting('server_version') as version,
+          current_schema() as schema, coalesce(has_schema_privilege(current_schema(), 'CREATE'), false) as "canCreate", current_user as "user",
+          t.tableowner as "tablesOwner", coalesce(pg_has_role(current_user, t.tableowner, 'MEMBER'), true) as "ownsTables"
+        from (select 1) one left join pg_tables t on t.schemaname = current_schema() and t.tablename = 'users'`)).rows[0] as DbServerInfo;
+      const problem = databaseServerProblem(info);
+      if (problem) throw new Error(problem);
       for (let waited = 0; !(await lock.query('select pg_try_advisory_lock($1) as ok', [MIGRATION_LOCK_ID])).rows[0].ok; waited += 1000) {
         if (waited >= 60_000) throw new Error('Timed out waiting for another instance to finish database migrations.');
         await new Promise((r) => setTimeout(r, 1000));
@@ -82,6 +111,7 @@ export async function openDb(opts: { memory?: boolean } = {}): Promise<Db> {
       await lock.query('select pg_advisory_unlock($1)', [MIGRATION_LOCK_ID]).catch(() => {});
       lock.release();
     }
+    } catch (e) { await pool.end().catch(() => {}); throw e; }
   } else {
     // The embedded development database lives on local, ephemeral disk. It must never serve a deployed server.
     if (config.isProd) throw new Error('Refusing to start the embedded development database outside development/test: set DATABASE_URL.');

@@ -94,10 +94,16 @@ describe('Truehost deployment guide', () => {
     expect(doc).toContain('AI_ENABLED=false'); expect(doc).toMatch(/Do \*\*not\*\* set `ALLOW_LIVE_PAYMENTS`/); expect(doc).toContain('sk_test_');
     expect(fs.existsSync(path.join(ROOT, 'app.cjs'))).toBe(true);
   });
+  it('documents the cPanel PostgreSQL requirements the server enforces: version 13+, private localhost connection, the explicit opt-in', () => {
+    const doc = read('docs/TRUEHOST_DEPLOYMENT.md');
+    expect(doc).toContain('DATABASE_ALLOW_LOCAL=true'); expect(doc).toMatch(/13 or newer/); expect(doc).toContain('select version();');
+    expect(doc).toMatch(/Remote PostgreSQL\* access \*\*off\*\*/); expect(doc).toContain('/api/admin/hosting/request-info');
+    expect(read('server/lib/db.ts')).toContain('MIN_POSTGRES_VERSION_NUM = 130000');
+  });
   it('names every required production variable and contains no real-looking secrets', () => {
     const doc = read('docs/TRUEHOST_DEPLOYMENT.md');
-    for (const v of ['NODE_ENV', 'SESSION_SECRET', 'APP_URL', 'DATABASE_URL', 'ADMIN_EMAILS', 'RESEND_API_KEY', 'MAIL_FROM', 'STORAGE_DRIVER', 'R2_ACCOUNT_ID',
+    for (const v of ['NODE_ENV', 'SESSION_SECRET', 'APP_URL', 'DATABASE_URL', 'DATABASE_ALLOW_LOCAL', 'ADMIN_EMAILS', 'RESEND_API_KEY', 'MAIL_FROM', 'STORAGE_DRIVER', 'R2_ACCOUNT_ID',
       'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'R2_BUCKET', 'PAYSTACK_SECRET_KEY', 'PAYSTACK_WEBHOOK_SECRET']) expect(doc, v).toContain('`' + v);
-    expect(doc).not.toMatch(/sk_(live|test)_[A-Za-z0-9]{12,}|whsec_[A-Za-z0-9]{12,}|re_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}/);
+    expect(doc).not.toMatch(/sk_(live|test)_[A-Za-z0-9]{12,}|whsec_[A-Za-z0-9]{12,}|re_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}|postgres(ql)?:\/\/[^\s'"`<>]+:[^\s'"`<>@]{6,}@/);
   });
 });
