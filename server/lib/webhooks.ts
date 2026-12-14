@@ -5,6 +5,7 @@ import { audit, notifyAdmins } from './audit';
 import { verifyLegacyPaystackSignature, verifyPaystackV1, SigFailure } from './paystackSignature';
 import { verifyTransaction } from './paystack';
 import { applyProviderStatus, settleMock, settleVerified } from './payments';
+import { isMembershipEvent, processMembershipCharge, processMembershipEvent } from './subscriptions';
 
 const MAX_ATTEMPTS = 8;
 
@@ -46,7 +47,9 @@ export async function acceptWebhook(db: Db, raw: Buffer, headers: Record<string,
   let evt: any; try { evt = JSON.parse(raw.toString('utf8')); } catch { return { status: 400, body: { error: 'Invalid JSON' } }; }
   if (!evt || typeof evt.event !== 'string') return { status: 400, body: { error: 'Invalid event' } };
   const sha = crypto.createHash('sha256').update(raw).digest('hex');
-  const eventId = evt.data?.id != null ? `${evt.event}:${evt.data.id}` : `${evt.event}:${sha}`;
+  // charge.* keep their original id (one per transaction). Subscription/invoice events can arrive several times for the same object with
+  // different content (e.g. invoice.update), so their id also includes the payload hash: only a byte-identical redelivery is a duplicate.
+  const eventId = evt.data?.id != null && !isMembershipEvent(evt.event) ? `${evt.event}:${evt.data.id}` : evt.data?.id != null ? `${evt.event}:${evt.data.id}:${sha.slice(0, 16)}` : `${evt.event}:${sha}`;
   const reference = typeof evt.data?.reference === 'string' ? evt.data.reference : null;
   const row = await db.one<{ id: string }>(
     `insert into webhook_events (provider, provider_event_id, event, reference, payload, signature_scheme, raw_sha256) values ('paystack',$1,$2,$3,$4::jsonb,$5,$6)
@@ -74,9 +77,12 @@ export async function processWebhookEvent(db: Db, id: string): Promise<string> {
     return 'retry';
   };
   try {
+    // Memberships (subscription.* / invoice.*): state is re-read from Paystack; provider errors throw and are retried below.
+    if (isMembershipEvent(ev.event)) return await finish(await processMembershipEvent(db, ev.event, ev.payload?.data));
     if (!ev.event.startsWith('charge.') || !ev.reference) return await finish('ignored');
     const p = await db.one<any>('select * from payments where reference = $1', [ev.reference]);
-    if (!p) return await finish('unknown_reference');
+    // Not a project payment: it may be a membership first payment or a monthly renewal (verified with Paystack first).
+    if (!p) return await finish(await processMembershipCharge(db, ev.event, ev.reference, ev.payload?.data));
     const data = ev.payload?.data ?? {};
 
     if (p.provider === 'mock') { // development only: a signed event for a mock payment settles via the mock path

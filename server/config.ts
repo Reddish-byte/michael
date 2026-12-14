@@ -97,6 +97,15 @@ export const config = {
   get pendingReuseMinutes() { return num(process.env.PAYMENT_PENDING_REUSE_MINUTES, 30); },
   /** Only overridable outside production (lets tests point at a local fake of the Paystack API). */
   get paystackBaseUrl() { const o = process.env.PAYSTACK_BASE_URL; return o && !isStrictMode() ? o.replace(/\/$/, '') : 'https://api.paystack.co'; },
+  /**
+   * Membership billing. "waitlist" (default): Arc/Crest only collect waitlist sign-ups and nothing is charged.
+   * "subscription": Arc/Crest are sold as monthly Paystack subscriptions using the plan codes below. Read at use time.
+   */
+  get membershipBilling(): 'waitlist' | 'subscription' { return process.env.MEMBERSHIP_BILLING === 'subscription' ? 'subscription' : 'waitlist'; },
+  /** Paystack plan codes (PLN_…) for the paid tiers. Prices live in the Paystack plans, not in this code. */
+  get membershipPlanCodes(): { arc: string; crest: string } { return { arc: (process.env.PAYSTACK_PLAN_ARC ?? '').trim(), crest: (process.env.PAYSTACK_PLAN_CREST ?? '').trim() }; },
+  /** True when the configured Paystack key is a test key (no real money moves). */
+  get paystackTestMode() { return (process.env.PAYSTACK_SECRET_KEY ?? '').startsWith('sk_test_'); },
   uploadDir: path.resolve(env.UPLOAD_DIR ?? 'data/uploads'),
   maxUploadBytes: num(env.MAX_UPLOAD_MB, 25) * 1024 * 1024,
   clamavHost: env.CLAMAV_HOST ?? '',
@@ -239,6 +248,7 @@ export function productionConfigProblems(e: NodeJS.ProcessEnv = process.env): st
   else if (mode !== 'paystack') p.push('PAYMENT_MODE must be "paystack" in production');
   if (mode === 'paystack' && !e.PAYSTACK_SECRET_KEY) p.push('PAYSTACK_SECRET_KEY is required');
   if (mode === 'paystack' && !e.PAYSTACK_WEBHOOK_SECRET) p.push('PAYSTACK_WEBHOOK_SECRET is required');
+  p.push(...membershipBillingProblems(e));
   if (!e.RESEND_API_KEY) p.push('RESEND_API_KEY is required to deliver sign-in codes');
   add(mailFromProblem(e.MAIL_FROM));
   p.push(...storageProblems(e));
@@ -254,6 +264,33 @@ export function productionConfigProblems(e: NodeJS.ProcessEnv = process.env): st
   if (e.AI_DAILY_TOKEN_BUDGET && !(Number.isInteger(Number(e.AI_DAILY_TOKEN_BUDGET)) && Number(e.AI_DAILY_TOKEN_BUDGET) >= 0)) p.push('AI_DAILY_TOKEN_BUDGET must be a whole number of tokens (0 disables AI)');
   if (e.AI_USER_DAILY_ASSESSMENTS && !(Number.isInteger(Number(e.AI_USER_DAILY_ASSESSMENTS)) && Number(e.AI_USER_DAILY_ASSESSMENTS) >= 0)) p.push('AI_USER_DAILY_ASSESSMENTS must be a whole number (0 = customers trigger no AI assessments)');
   if (e.TRUST_PROXY_HOPS !== undefined && e.TRUST_PROXY_HOPS !== '' && !(Number.isInteger(Number(e.TRUST_PROXY_HOPS)) && Number(e.TRUST_PROXY_HOPS) >= 0 && Number(e.TRUST_PROXY_HOPS) <= 5)) p.push('TRUST_PROXY_HOPS must be a whole number from 0 to 5');
+  return p;
+}
+
+const PLAN_CODE_RE = /^PLN_[A-Za-z0-9]{4,40}$/;
+/**
+ * Membership subscriptions in production. Nothing is required while MEMBERSHIP_BILLING is unset/"waitlist" (the default), so
+ * deploying this code changes nothing until billing is switched on deliberately. When it is on: both plan codes must be set,
+ * payments must be real Paystack, and the key must be LIVE (sk_live_ + ALLOW_LIVE_PAYMENTS=true). A test key is accepted only
+ * with the explicit MEMBERSHIP_ALLOW_TEST_KEY=true (for a test-mode rehearsal on the real server) — never silently.
+ */
+export function membershipBillingProblems(e: NodeJS.ProcessEnv): string[] {
+  const mode = e.MEMBERSHIP_BILLING;
+  if (mode === undefined || mode === '' || mode === 'waitlist') return [];
+  if (mode !== 'subscription') return ['MEMBERSHIP_BILLING must be "waitlist" or "subscription"'];
+  const p: string[] = [];
+  if ((e.PAYMENT_MODE ?? 'paystack') !== 'paystack') p.push('MEMBERSHIP_BILLING=subscription requires PAYMENT_MODE=paystack');
+  for (const [k, label] of [['PAYSTACK_PLAN_ARC', 'Arc'], ['PAYSTACK_PLAN_CREST', 'Crest']] as const) {
+    const v = (e[k] ?? '').trim();
+    if (!v) p.push(`${k} is required when MEMBERSHIP_BILLING=subscription (the Paystack plan code for ${label}, PLN_…)`);
+    else if (!PLAN_CODE_RE.test(v)) p.push(`${k} is not a Paystack plan code (expected PLN_…)`);
+  }
+  if ((e.PAYSTACK_PLAN_ARC ?? '').trim() && (e.PAYSTACK_PLAN_ARC ?? '').trim() === (e.PAYSTACK_PLAN_CREST ?? '').trim()) p.push('PAYSTACK_PLAN_ARC and PAYSTACK_PLAN_CREST must be different plans');
+  const key = e.PAYSTACK_SECRET_KEY ?? '';
+  const testAllowed = e.MEMBERSHIP_ALLOW_TEST_KEY === 'true';
+  if (key.startsWith('sk_test_') && !testAllowed) p.push('MEMBERSHIP_BILLING=subscription with a TEST Paystack key: memberships would not take real payments. Use the live key (sk_live_ with ALLOW_LIVE_PAYMENTS=true), or set MEMBERSHIP_ALLOW_TEST_KEY=true only for a deliberate test-mode rehearsal');
+  if (key.startsWith('sk_live_') && e.ALLOW_LIVE_PAYMENTS !== 'true') p.push('MEMBERSHIP_BILLING=subscription with a live key needs ALLOW_LIVE_PAYMENTS=true');
+  if (e.MEMBERSHIP_ALLOW_TEST_KEY && e.MEMBERSHIP_ALLOW_TEST_KEY !== 'true' && e.MEMBERSHIP_ALLOW_TEST_KEY !== 'false') p.push('MEMBERSHIP_ALLOW_TEST_KEY must be true or false');
   return p;
 }
 

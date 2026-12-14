@@ -107,6 +107,15 @@ Nothing is deleted. Back up the database first as you would before any deploy.
 - `revision_requests.change_token`: a nullable column recording whether a token was spent on (or refunded for) that request.
 - `membership_waitlist`: Arc and Crest sign-ups, one per email and tier.
 
-Billing is not live: tiers are set by an administrator in the project portal, and Arc/Crest only collect waitlist sign-ups. Paystack is not involved. Verified on PostgreSQL 16 by `tests/membership.test.ts` (including concurrent spends); not yet run on the Truehost PostgreSQL 13 server.
+Without `MEMBERSHIP_BILLING=subscription`, tiers are set by an administrator in the project portal and Arc/Crest only collect waitlist sign-ups. Verified on PostgreSQL 16 by `tests/membership.test.ts` (including concurrent spends).
+
+`server/migrations/006_membership_subscriptions.sql` (additive; nothing existing is changed or removed) adds paid monthly memberships through Paystack Subscriptions:
+- `membership_subscriptions`: one row per subscription (tier, status, Paystack plan, customer and subscription codes, the period paid for, the next payment date, the card's brand and last four digits). A unique index allows only one running subscription per client. The Paystack email token needed to cancel is kept here and never sent to any browser, including the admin's.
+- `membership_payments`: every membership charge (first month and renewals) with its amount, status, Paystack reference and transaction id (both unique, so a payment can never be recorded twice) and the month it pays for.
+- `change_token_ledger`: gains `membership_payment_id` and the reason `subscription_payment`. A unique index allows at most one token credit per paid month, so a repeated webhook can never add tokens twice. The existing reason check is replaced by the same list plus the new reason; existing rows are untouched.
+
+Tested on PostgreSQL **13.23** (the Truehost version) as a non-superuser that only has `GRANT ALL` on its database, like a cPanel user, and on PostgreSQL 16: fresh installs, and an upgrade from 005 with existing members and token history (kept unchanged).
+
+How paid memberships work, and the Paystack setup: `docs/TRUEHOST_DEPLOYMENT.md`, section 10.
 
 The membership section's currency selector uses `GET /api/rates`, which the server fetches from `open.er-api.com` at most every 12 hours (5-second timeout, cached, and the previous rates are kept if the source fails). If outbound HTTPS to that host is blocked, prices simply show in US dollars; nothing else is affected. The browser never contacts the rates source, so the Content Security Policy is unchanged.

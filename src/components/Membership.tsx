@@ -5,7 +5,7 @@ import { TierMark } from './TierMark';
 import TrueFocus from './reactbits/TrueFocus.jsx';
 import { MEMBERSHIP, type Tier, type TierId } from '../config/membership';
 import { CURRENCIES, type Currency, detectCurrency, formatPrice, loadRates, type Rates, saveCurrency } from '../lib/currency';
-import { joinWaitlist, startCheckout } from '../lib/membershipService';
+import { formatNaira, getPlans, joinWaitlist, type Plans, startCheckout } from '../lib/membershipService';
 import { useAuth } from '../lib/auth';
 import { errMsg } from './ui';
 import { useIsMobile, useMedia } from '../lib/env';
@@ -16,8 +16,16 @@ const MARK: Record<TierId, [number, number]> = { dot: [0, 0.5], arc: [0.5, 1], c
 const LASER_ON_MOBILE = false;
 const LaserFlow = lazy(() => import('./reactbits/LaserFlow.jsx'));
 
-function TierCard({ tier, price, cardRef }: { tier: Tier; price: string; cardRef?: React.Ref<HTMLElement> }) {
-  const [active, setActive] = useState(false);
+function TierCard({ tier, price, approx, billed, cardRef }: { tier: Tier; price: string; approx?: string; billed: boolean; cardRef?: React.Ref<HTMLElement> }) {
+  const [active, setActive] = useState(false); const { user } = useAuth(); const [busy, setBusy] = useState(false); const [error, setError] = useState('');
+  const join = async () => {
+    setBusy(true); setError('');
+    try {
+      const r = await startCheckout(tier.id, !!user);
+      if (r.kind === 'unavailable') setError('Checkout is unavailable right now. Please try again shortly.');
+      if (r.kind === 'waitlist' || r.kind === 'unavailable') setBusy(false); // a redirect leaves the page busy
+    } catch (e) { setError(errMsg(e)); setBusy(false); }
+  };
   const [k, hk] = MARK[tier.id];
   return (
     <article ref={cardRef} className={`tier glass glass--lg${tier.featured ? ' tier--featured' : ''}`} aria-labelledby={`tier-${tier.id}`}
@@ -29,13 +37,15 @@ function TierCard({ tier, price, cardRef }: { tier: Tier; price: string; cardRef
       <h3 id={`tier-${tier.id}`} className="tier__name">{tier.name}</h3>
       <p className="tier__tagline muted">{tier.tagline}</p>
       <p className="tier__price"><span className="tier__amount">{price}</span>{tier.priceUSD > 0 && <span className="muted"> /month</span>}</p>
+      {approx && <p className="tiny muted tier__approx">≈ {approx} a month</p>}
       <p className="tier__tokens"><strong>{tier.changeTokensPerMonth}</strong><span>change tokens a month</span></p>
       <ul className="tier__perks">{tier.perks.map((p) => <li key={p}>{p}</li>)}</ul>
       <div className="tier__cta">
         {tier.id === 'dot'
           ? <GlassLink to="/start" arrow>Start a project</GlassLink>
-          : <GlassButton variant={tier.featured ? 'primary' : undefined} onClick={() => startCheckout(tier.id)}>Join {tier.name}</GlassButton>}
+          : <GlassButton variant={tier.featured ? 'primary' : undefined} disabled={busy} onClick={join}>{busy ? 'Opening checkout…' : billed ? `Subscribe to ${tier.name}` : `Join ${tier.name}`}</GlassButton>}
       </div>
+      {error && <p className="tiny" role="alert" style={{ color: 'var(--bad)' }}>{error}</p>}
     </article>
   );
 }
@@ -92,7 +102,15 @@ export function Membership() {
   const mobile = useIsMobile(); const narrow = useMedia('(max-width: 767px)'); // cards stack below 768 px
   const [currency, setCurrency] = useState<Currency>(() => detectCurrency());
   const [rates, setRates] = useState<Rates | null>(null);
-  useEffect(() => { let on = true; loadRates().then((r) => on && setRates(r)); return () => { on = false; }; }, []);
+  const [plans, setPlans] = useState<Plans | null>(null);
+  useEffect(() => { let on = true; loadRates().then((r) => on && setRates(r)); getPlans().then((p) => on && setPlans(p)); return () => { on = false; }; }, []);
+  // Subscription mode: the price IS the Paystack plan's naira amount; other currencies are shown only as an approximation.
+  const billed = plans?.billing === 'subscription' && plans.available;
+  const planFor = (id: TierId) => (billed ? plans!.plans.find((p) => p.tier === id) : undefined);
+  const approxOf = (kobo: number) => {
+    if (currency === 'NGN' || !rates?.NGN) return undefined;
+    const r = formatPrice(kobo / 100 / rates.NGN, currency, rates); return r.currency === currency ? r.text : undefined;
+  };
   const pick = (c: Currency) => { setCurrency(c); saveCurrency(c); };
   const shown = (usd: number) => formatPrice(usd, currency, rates);
   const fellBack = currency !== 'USD' && !rates?.[currency];
@@ -124,19 +142,22 @@ export function Membership() {
           <span aria-hidden="true"><TrueFocus sentence="Dot. Arc. Crest." focusStyle="brackets" borderColor="#dcc9a1" blurAmount={4} animationDuration={0.5} pauseBetweenAnimations={1.2} /></span>
         </h2>
         <p className="membership__lead muted">Every Creston site starts as a dot. Membership keeps it growing: change tokens for the small things, and priority when it matters.</p>
-        <div className="membership__currency">
+        {!billed && <div className="membership__currency">
           <label htmlFor="currency" className="label">Prices in</label>
           <select id="currency" className="select input--sm" value={currency} onChange={(e) => pick(e.target.value as Currency)}>
             {CURRENCIES.map((c) => <option key={c} value={c}>{c}</option>)}
           </select>
-        </div>
+        </div>}
         <div className="tiers">
-          {MEMBERSHIP.tiers.map((t) => <TierCard key={t.id} tier={t} price={shown(t.priceUSD).text} cardRef={t.id === 'crest' ? crest : undefined} />)}
+          {MEMBERSHIP.tiers.map((t) => { const p = planFor(t.id); return <TierCard key={t.id} tier={t} billed={billed} price={p ? formatNaira(p.amount_kobo) : shown(t.priceUSD).text} approx={p ? approxOf(p.amount_kobo) : undefined} cardRef={t.id === 'crest' ? crest : undefined} />; })}
         </div>
-        <p className="membership__note tiny muted">
+        {billed ? <p className="membership__note tiny muted">
+          Billed monthly in naira (NGN) through Paystack and renewed automatically each month. Cancel any time from your portal: you keep everything you’ve paid for until the end of that month.
+          {plans?.test_mode ? ' Test mode: no real money is taken.' : ''}
+        </p> : <p className="membership__note tiny muted">
           {fellBack ? 'Live exchange rates are unavailable right now, so prices are shown in US dollars. ' : 'Shown in your chosen currency, converted from US dollars. '}
           Memberships aren’t billed yet: joining puts you on the waitlist, and Creston confirms the price in naira (NGN) before anything is charged.
-        </p>
+        </p>}
         <details className="fold token-explainer glass">
           <summary>What’s a change token?</summary>
           <p>{MEMBERSHIP.changeToken.definition}</p>

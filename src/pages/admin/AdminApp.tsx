@@ -10,6 +10,7 @@ import { useAuth } from '../../lib/auth';
 
 const Workspace = lazy(() => import('./Workspace'));
 const Portal = lazy(() => import('../client/Portal'));
+const Members = lazy(() => import('./Members'));
 
 function Dashboard() {
   const d = useLoad(() => api('/admin/dashboard'), []); const feed = useLoad(() => api('/admin/enquiries'), []); const nav = useNavigate();
@@ -104,11 +105,11 @@ export default function AdminApp() {
   return (
     <ToastProvider><div className="app adm">
       <aside className="adm__side" aria-label="Admin"><Link to="/" className="topbar__brand"><i />Creston</Link>
-        <NavLink end to="/admin">◎ Dashboard</NavLink><NavLink to="/admin/enquiries">✉ Enquiries</NavLink><NavLink to="/admin/projects">▣ Projects</NavLink><NavLink to="/admin/catalogue">₦ Pricing</NavLink><NavLink to="/admin/agreements">§ Agreement</NavLink><NavLink to="/admin/analytics">∿ Insights</NavLink><NavLink to="/admin/outbox">✎ Outbox</NavLink>
+        <NavLink end to="/admin">◎ Dashboard</NavLink><NavLink to="/admin/enquiries">✉ Enquiries</NavLink><NavLink to="/admin/projects">▣ Projects</NavLink><NavLink to="/admin/members">◐ Members</NavLink><NavLink to="/admin/catalogue">₦ Pricing</NavLink><NavLink to="/admin/agreements">§ Agreement</NavLink><NavLink to="/admin/analytics">∿ Insights</NavLink><NavLink to="/admin/outbox">✎ Outbox</NavLink>
         <div className="spacer" style={{ flex: 1 }} /><button className="btn btn--sm" onClick={async () => { await logout(); nav('/'); }}>Sign out</button></aside>
       <div className="adm__main"><Suspense fallback={<Spinner />}><Routes>
         <Route index element={<Dashboard />} /><Route path="enquiries" element={<Enquiries />} /><Route path="enquiries/:id" element={<Workspace />} /><Route path="projects" element={<Projects />} /><Route path="projects/:id" element={<Portal />} />
-        <Route path="catalogue" element={<Catalogue />} /><Route path="agreements" element={<Agreements />} /><Route path="analytics" element={<Analytics />} /><Route path="outbox" element={<Outbox />} />
+        <Route path="catalogue" element={<Catalogue />} /><Route path="agreements" element={<Agreements />} /><Route path="analytics" element={<Analytics />} /><Route path="outbox" element={<Outbox />} /><Route path="members" element={<Members />} />
       </Routes></Suspense></div></div></ToastProvider>
   );
 }

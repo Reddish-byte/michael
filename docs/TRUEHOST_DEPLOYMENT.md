@@ -107,7 +107,9 @@ the server runs normally from a production-only install, using the uploaded `dis
 `STORAGE_DRIVER=r2`, `R2_ACCOUNT_ID` (or `R2_ENDPOINT`), `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET`,
 `PAYSTACK_SECRET_KEY` (**`sk_test_…`**), `PAYSTACK_WEBHOOK_SECRET`.
 
-**Launch decisions:** `AI_ENABLED=false` and **no** `GEMINI_API_KEY`. Do **not** set `ALLOW_LIVE_PAYMENTS`.
+**Launch decisions:** `AI_ENABLED=false` and **no** `GEMINI_API_KEY`. Do **not** set `ALLOW_LIVE_PAYMENTS` until you deliberately go live (section 10).
+
+**Memberships (optional, section 10):** `MEMBERSHIP_BILLING`, `PAYSTACK_PLAN_ARC`, `PAYSTACK_PLAN_CREST`, and on staging only `MEMBERSHIP_ALLOW_TEST_KEY`.
 
 **Recommended:** `DATABASE_POOL_MAX=4`; `TRUST_PROXY_HOPS` once you have checked it (section 7).
 
@@ -166,6 +168,33 @@ configuration exits with code 1 before anything is opened; SIGTERM runs the grac
 **Not tested:** Phusion Passenger or LiteSpeed's Node.js handler themselves, and Truehost's limits.
 
 ---
+
+## 10. Monthly memberships (Paystack Subscriptions)
+
+Off by default: without `MEMBERSHIP_BILLING=subscription` the site keeps the Arc/Crest waitlist and nothing below applies.
+
+**How it works**
+- The member presses *Subscribe* (signed in), and Creston opens Paystack's checkout for the monthly **plan**. Paystack takes the first month and then charges the same card every month by itself; Creston runs no billing scheduler.
+- Nothing is granted when the browser comes back. Creston asks Paystack (`GET /transaction/verify`) and checks the amount, currency, plan, reference and member before activating. Anything that does not match is held as *needs review* and the admins are notified.
+- Renewals arrive as `charge.success` webhooks. Creston verifies each one with Paystack, records it once (by transaction id and reference) and then extends the paid period by a month and adds that month's change tokens, up to the tier's limit. A repeated webhook changes nothing.
+- `subscription.create`, `subscription.not_renew`, `subscription.disable`, `invoice.create`, `invoice.update` and `invoice.payment_failed` make Creston re-read the subscription from Paystack (`GET /subscription/:code`) instead of trusting the webhook body. `subscription.expiring_cards` emails the member to update their card.
+- **Failed renewal:** Paystack does not retry. The membership is marked *payment needed*, the member is emailed, and no tokens are added. Benefits continue only until the end of the month already paid for; after that the member drops to Dot (tokens they already have are kept). They can update their card on Paystack's own page (Creston asks Paystack for the link) or start a new subscription, which stops the failed one first.
+- **Cancel:** from *Portal → Membership*, after a confirmation. Creston turns renewal off at Paystack (`POST /subscription/disable`) first; if Paystack cannot be reached nothing changes. The member keeps everything until the end of the paid month, can turn renewal back on until then, and then drops to Dot. No refunds are made by the system.
+- **Changing tier** (Arc ↔ Crest) is not automatic: the member cancels and subscribes again once the paid month ends. Admins cannot override the tier of a paying member.
+- Admin → **Members** shows members, status, recurring revenue (from recorded payments), failed renewals, cancellations, payments and token credits. No card numbers or Paystack tokens are shown.
+
+**Paystack dashboard (do this first in TEST mode, then again in LIVE mode)**
+1. *Plans → Create plan* twice: "Arc" and "Crest", interval **Monthly**, currency **NGN**, with the prices you choose. Creston reads the price from the plan; it is not written anywhere in the code. Leave "invoice limit" empty (renew until cancelled).
+2. Copy each plan code (`PLN_…`) into `PAYSTACK_PLAN_ARC` and `PAYSTACK_PLAN_CREST`. Test-mode and live-mode plans have **different** codes.
+3. The webhook URL is the same one deposits use: `https://<your domain>/api/payments/webhook`. Paystack sends every event there; Creston ignores the ones it does not need.
+4. In the Paystack dashboard settings, decide whether Paystack should also email members about their subscription (Creston sends its own emails either way).
+
+**Turning it on**
+- Staging, test mode: `MEMBERSHIP_BILLING=subscription`, the two test plan codes, the `sk_test_` key, and `MEMBERSHIP_ALLOW_TEST_KEY=true` (production refuses to sell memberships on a test key without it, so a live site can never silently take test payments). Walk through `docs/PAYSTACK_SANDBOX.md` plus: subscribe, cancel, turn renewal back on, and a failed-card subscription (Paystack test cards).
+- Live: the live plan codes, the `sk_live_` key and its webhook secret, `ALLOW_LIVE_PAYMENTS=true`, and **remove** `MEMBERSHIP_ALLOW_TEST_KEY`. Note that Paystack has one secret key per account, so switching to the live key also makes **project deposits** live.
+- The server refuses to start if membership billing is on but a plan code is missing or malformed, the payment mode is not Paystack, a test key is used without the explicit staging flag, or a live key is used without `ALLOW_LIVE_PAYMENTS=true`. If a plan is wrong (not monthly, not NGN), checkout stays closed and Admin → Members says why.
+
+**Not verified yet:** no request has been made to the real Paystack API. The tests run against a local imitation of the documented endpoints, so the exact webhook bodies and the subscription lookup by customer and plan must be confirmed in Paystack test mode before going live.
 
 ## Appendix: if you later move to a VPS
 

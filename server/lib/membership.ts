@@ -15,12 +15,12 @@ export type MembershipRow = {
   free_management_until: Date | null; source: string; updated_at: Date;
 };
 
-type LedgerReason = 'monthly_refill' | 'admin_grant' | 'admin_revoke' | 'spend' | 'refund';
+type LedgerReason = 'monthly_refill' | 'admin_grant' | 'admin_revoke' | 'spend' | 'refund' | 'subscription_payment';
 const MAX_CATCH_UP_MONTHS = 36;
 
-async function writeLedger(q: Q, userId: string, delta: number, balanceAfter: number, reason: LedgerReason, extra: { revisionId?: string; actorId?: string | null; note?: string } = {}) {
-  await q.query('insert into change_token_ledger (user_id, delta, balance_after, reason, revision_id, actor_id, note) values ($1,$2,$3,$4,$5,$6,$7)',
-    [userId, delta, balanceAfter, reason, extra.revisionId ?? null, extra.actorId ?? null, extra.note ?? null]);
+async function writeLedger(q: Q, userId: string, delta: number, balanceAfter: number, reason: LedgerReason, extra: { revisionId?: string; actorId?: string | null; note?: string; membershipPaymentId?: string } = {}) {
+  await q.query('insert into change_token_ledger (user_id, delta, balance_after, reason, revision_id, actor_id, note, membership_payment_id) values ($1,$2,$3,$4,$5,$6,$7,$8)',
+    [userId, delta, balanceAfter, reason, extra.revisionId ?? null, extra.actorId ?? null, extra.note ?? null, extra.membershipPaymentId ?? null]);
 }
 
 /**
@@ -29,7 +29,20 @@ async function writeLedger(q: Q, userId: string, delta: number, balanceAfter: nu
  */
 export async function lockMembership(q: Q, userId: string, now = new Date()): Promise<MembershipRow> {
   await q.query('insert into memberships (user_id) values ($1) on conflict (user_id) do nothing', [userId]);
-  const m = (await q.one<MembershipRow>('select * from memberships where user_id = $1 for update', [userId]))!;
+  let m = (await q.one<MembershipRow>('select * from memberships where user_id = $1 for update', [userId]))!;
+  if (m.source === 'subscription') {
+    // Paid by subscription: tokens come only from verified payments (grantSubscriptionPeriod), never from the calendar.
+    // When the last paid period has ended, the tier falls back to Dot. Tokens already credited are kept.
+    if (m.tier !== 'dot') {
+      const live = await q.one<{ id: string }>(`select id from membership_subscriptions where user_id = $1 and paid_through > $2 and status in ('active','non_renewing','attention','cancelled','completed') limit 1`, [userId, now]);
+      if (!live) {
+        m = (await q.one<MembershipRow>(`update memberships set tier = 'dot', updated_at = now() where user_id = $1 returning *`, [userId]))!;
+        await q.query(`update membership_subscriptions set status = 'expired', ended_at = coalesce(ended_at, now()), updated_at = now() where user_id = $1 and status in ('non_renewing','cancelled','completed') and (paid_through is null or paid_through <= $2)`, [userId, now]);
+        await audit(q, null, 'membership.lapsed', 'user', userId, {});
+      }
+    }
+    return m;
+  }
   const tier = tierById(m.tier);
   if (!tier || tier.changeTokensPerMonth <= 0 || !m.tokens_refreshed_at) return m;
   let balance = m.token_balance; let at = new Date(m.tokens_refreshed_at); let changed = false;
@@ -55,7 +68,7 @@ export async function membershipView(q: Q, m: MembershipRow) {
   const ledger = await q.query<any>('select delta, balance_after, reason, revision_id, created_at from change_token_ledger where user_id = $1 order by created_at desc, id desc limit 20', [m.user_id]);
   return {
     tier: m.tier, tier_name: tier.name, token_balance: m.token_balance, tokens_per_month: tier.changeTokensPerMonth, rollover_cap: tier.tokenRolloverCap,
-    started_at: m.started_at, next_refill_at: nextRefillAt(m), free_management_until: m.free_management_until,
+    started_at: m.started_at, next_refill_at: m.source === 'subscription' ? null : nextRefillAt(m), free_management_until: m.free_management_until, billing_source: m.source,
     ledger: ledger.map((l) => ({ delta: l.delta, balance_after: l.balance_after, reason: l.reason, revision_id: l.revision_id, created_at: l.created_at })),
   };
 }
@@ -87,6 +100,8 @@ export async function refundTokenForRevision(q: Q, revisionId: string, actor: Au
 /** Admin: set a member's tier. Moving onto a paid tier starts it now and credits the first month's tokens. */
 export async function setTier(q: Q, userId: string, tierId: TierId, actor: AuthUser) {
   const m = await lockMembership(q, userId);
+  const billed = await q.one(`select 1 from membership_subscriptions where user_id = $1 and status in ('pending','active','non_renewing','attention') and (status <> 'non_renewing' or paid_through > now())`, [userId]);
+  if (billed) throw new HttpError(409, 'This member pays by subscription, so their tier follows their payments. Ask them to cancel first, or adjust tokens instead.');
   const tier = tierById(tierId)!;
   if (m.tier === tierId) return m;
   const now = new Date();
@@ -99,7 +114,7 @@ export async function setTier(q: Q, userId: string, tierId: TierId, actor: AuthU
   }
   const freeUntil = tier.freeManagementMonths ? addMonths(now, tier.freeManagementMonths) : null;
   const row = (await q.one<MembershipRow>(`update memberships set tier = $2, token_balance = $3, started_at = $4, tokens_refreshed_at = $5,
-      free_management_until = coalesce($6, free_management_until), source = 'admin', updated_at = now() where user_id = $1 returning *`,
+      free_management_until = coalesce($6::timestamptz, free_management_until), source = 'admin', updated_at = now() where user_id = $1 returning *`,
     [userId, tierId, balance, paid ? now : null, paid ? now : null, freeUntil]))!;
   // Moving back to Dot keeps any tokens already held (they were earned); an admin can remove them explicitly.
   await audit(q, actor, 'membership.tier', 'user', userId, { from: m.tier, to: tierId });
@@ -114,4 +129,23 @@ export async function adjustTokens(q: Q, userId: string, delta: number, note: st
   await writeLedger(q, userId, delta, r.token_balance, delta > 0 ? 'admin_grant' : 'admin_revoke', { actorId: actor.id, note });
   await audit(q, actor, 'change_token.adjust', 'user', userId, { delta, note });
   return r.token_balance;
+}
+
+/**
+ * One PAID subscription period: sets the member's tier and credits that month's tokens (rollover cap applies), linked to the
+ * membership payment. Inside db.tx(), called only after the payment is verified and marked paid in the same transaction.
+ * The database allows one credit per membership payment, so this can never double-grant.
+ */
+export async function grantSubscriptionPeriod(q: Q, userId: string, tierId: TierId, membershipPaymentId: string, opts: { first: boolean }) {
+  const m = await lockMembership(q, userId);
+  const tier = tierById(tierId)!;
+  const after = refilledBalance(m.token_balance, tier);
+  if (after !== m.token_balance) await writeLedger(q, userId, after - m.token_balance, after, 'subscription_payment', { membershipPaymentId, note: `${tier.name} ${opts.first ? 'first month' : 'monthly tokens'}` });
+  const now = new Date();
+  const freeUntil = opts.first && tier.freeManagementMonths && !m.free_management_until ? addMonths(now, tier.freeManagementMonths) : null;
+  await q.query(`update memberships set tier = $2, token_balance = $3, started_at = case when tier = $2 and started_at is not null then started_at else $4 end,
+      tokens_refreshed_at = $4, free_management_until = coalesce($5::timestamptz, free_management_until), source = 'subscription', updated_at = now() where user_id = $1`,
+    [userId, tierId, after, now, freeUntil]);
+  if (m.tier !== tierId) await audit(q, null, 'membership.tier', 'user', userId, { from: m.tier, to: tierId, source: 'subscription' });
+  return after;
 }

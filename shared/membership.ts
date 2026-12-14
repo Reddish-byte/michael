@@ -58,7 +58,7 @@ export const MEMBERSHIP = {
         '10% off new Creston builds',
         'Priority queue: your changes start before standard requests',
         'Monthly site health check: speed, uptime, broken links',
-        'Direct WhatsApp support line',
+        // 'Direct WhatsApp support line' is withheld until Creston has an official WhatsApp business contact (see src/config/social.ts).
       ],
     },
     {

@@ -19,6 +19,8 @@ const { PayReturn, MockPay, ProjectWelcome } = {
   MockPay: lazy(() => import('./Pay').then((m) => ({ default: m.MockPay }))),
   ProjectWelcome: lazy(() => import('./Pay').then((m) => ({ default: m.ProjectWelcome }))),
 };
+const MembershipPage = lazy(() => import('./MembershipPage').then((m) => ({ default: m.MembershipPage })));
+const MembershipReturn = lazy(() => import('./MembershipPage').then((m) => ({ default: m.MembershipReturn })));
 
 function Bell() {
   const [open, setOpen] = useState(false); const q = useLoad(() => api('/notifications'), []); const nav = useNavigate();
@@ -42,7 +44,7 @@ function Shell({ children }: { children: React.ReactNode }) {
     <div className="app">
       <header className="topbar">
         <Link to="/app" className="topbar__brand"><i />Creston</Link>
-        <nav className="topbar__nav" aria-label="Portal"><NavLink end to="/app">Home</NavLink><NavLink to="/app/new">New enquiry</NavLink><NavLink to="/app/account">Account</NavLink></nav>
+        <nav className="topbar__nav" aria-label="Portal"><NavLink end to="/app">Home</NavLink><NavLink to="/app/new">New enquiry</NavLink><NavLink to="/app/membership">Membership</NavLink><NavLink to="/app/account">Account</NavLink></nav>
         <div className="topbar__right"><Bell /><button className="btn btn--sm" onClick={async () => { await logout(); nav('/'); }}>Sign out</button></div>
       </header>
       {children}
@@ -142,6 +144,7 @@ function Account() {
   return (<main className="page page--narrow"><h1 className="plain">Account</h1>
     <Card><div className="field"><label>Email</label><input className="input" value={user?.email ?? ''} disabled /></div><div className="field"><label>Name</label><input className="input" value={name} onChange={(e) => setName(e.target.value)} /></div><div className="field"><label>Business</label><input className="input" value={business} onChange={(e) => setBusiness(e.target.value)} /></div><div className="field"><label>Phone</label><input className="input" value={phone} onChange={(e) => setPhone(e.target.value)} /></div>
       <GlassButton variant="primary" onClick={async () => { try { await api('/me', { method: 'PATCH', body: { name, business, phone } }); await refresh(); toast('Saved'); } catch (e) { toast(errMsg(e), true); } }}>Save</GlassButton></Card>
+    <Card><div className="row row--between"><h3>Membership</h3><Link className="link small" to="/app/membership">Manage membership →</Link></div><p className="muted small">Your plan, next payment, change tokens and membership receipts.</p></Card>
     <Card><h3>Payment history</h3>{(pay.data ?? []).length === 0 ? <p className="muted small">No payments yet.</p> : <table className="tbl resp"><thead><tr><th>Ref</th><th>Type</th><th>Amount</th><th>Status</th></tr></thead><tbody>{pay.data.map((p: any) => <tr key={p.id}><td data-l="Ref" className="mono tiny">{p.ref}</td><td data-l="Type">{p.kind}</td><td data-l="Amount">₦{(p.amount_kobo / 100).toLocaleString()}</td><td data-l="Status"><StatusPill s={p.status} /></td></tr>)}</tbody></table>}</Card>
     <Card><h3>Security</h3><p className="muted small">Signing out everywhere ends every active session on all your devices.</p><button className="btn btn--sm" onClick={async () => { await api('/auth/logout-all', { method: 'POST' }); location.href = '/'; }}>Sign out of all devices</button></Card>
   </main>);
@@ -153,7 +156,7 @@ export default function ClientApp() {
   if (!user) return <Navigate to={`/auth?next=${encodeURIComponent(loc.pathname + loc.search)}`} replace />;
   if (user.role === 'admin' && loc.pathname === '/app') return <Navigate to="/admin" replace />;
   // Private registration welcome: shown once, straight after sign-up, before anything else.
-  if (user.role === 'client' && profile && !profile.welcome_seen_at && !loc.pathname.startsWith('/app/welcome') && !loc.pathname.startsWith('/app/pay'))
+  if (user.role === 'client' && profile && !profile.welcome_seen_at && !loc.pathname.startsWith('/app/welcome') && !loc.pathname.startsWith('/app/pay') && !loc.pathname.startsWith('/app/membership/return'))
     return <Navigate to={`/app/welcome?next=${encodeURIComponent(loc.pathname + loc.search)}`} replace />;
   void QUESTIONS;
   return (
@@ -165,6 +168,7 @@ export default function ClientApp() {
         <Route path="pay/return" element={<PayReturn />} /><Route path="pay/mock" element={<MockPay />} />
         <Route path="*" element={<Shell><Routes>
           <Route index element={<Dashboard />} /><Route path="new" element={<NewEnquiry />} /><Route path="account" element={<Account />} />
+          <Route path="membership" element={<MembershipPage />} /><Route path="membership/return" element={<MembershipReturn />} />
           <Route path="enquiries/:id/quotation" element={<Quote />} /><Route path="projects/:id" element={<Portal />} />
         </Routes></Shell>} />
       </Routes>
