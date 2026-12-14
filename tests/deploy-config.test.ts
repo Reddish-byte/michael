@@ -51,8 +51,9 @@ describe('Render deployment configuration (Option B: one web service)', () => {
 });
 
 describe('local development configuration (fresh checkout)', () => {
-  it('`npm run dev` loads the committed .env.development BEFORE the personal .env, so a fresh checkout starts in development mode', () => {
-    expect(pkg.scripts['dev:server']).toBe('tsx watch --env-file=.env.development --env-file-if-exists=.env server/index.ts');
+  it('`npm run dev` loads the committed .env.development BEFORE the personal .env (scripts/dev-env.mjs), so a fresh checkout starts in development mode', () => {
+    expect(pkg.scripts['dev:server']).toBe('tsx watch --import ./scripts/dev-env.mjs server/index.ts');
+    expect(read('scripts/dev-env.mjs')).toMatch(/name: '\.env\.development', required: true \}, \{ name: '\.env', required: false/);
     expect(fs.existsSync(path.join(ROOT, '.env.development'))).toBe(true);
     expect(read('.gitignore')).not.toMatch(/^\.env\.development$|^\.env\.\*$/m); // it must stay tracked
   });
