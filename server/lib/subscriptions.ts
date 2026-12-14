@@ -421,6 +421,19 @@ async function liveSubscription(q: Q, userId: string) {
   return q.one<any>(`select * from membership_subscriptions where user_id = $1 and status = any($2) order by created_at desc limit 1`, [userId, ['active', 'non_renewing', 'attention']]);
 }
 
+/**
+ * A paid membership whose Paystack subscription code is not stored yet (Paystack creates the subscription moments after the first
+ * charge, and the subscription.create webhook may be late or, on a local copy, never arrive): ask Paystack once more before refusing.
+ * Linking uses the same checked path as the return page (customer + plan, codes never taken from the browser). Never throws.
+ */
+async function withProviderLink(db: Db, s: any) {
+  if (!s || s.subscription_code || !s.paystack_customer_code) return s;
+  const p = await db.one<{ reference: string }>(`select reference from membership_payments where subscription_id = $1 and status = 'paid' order by paid_at asc limit 1`, [s.id]);
+  if (!p) return s;
+  await linkProviderSubscription(db, p.reference).catch((e) => console.warn('[membership] could not link the Paystack subscription yet:', e?.message ?? e));
+  return (await db.one<any>('select * from membership_subscriptions where id = $1', [s.id])) ?? s;
+}
+
 async function endAtProvider(db: Db, s: any, actor: AuthUser, why: string) {
   if (s.subscription_code && s.email_token) {
     try { await disableSubscription(s.subscription_code, s.email_token); }
@@ -436,7 +449,7 @@ async function endAtProvider(db: Db, s: any, actor: AuthUser, why: string) {
 
 /** Stops automatic renewal. Paid time is kept: benefits continue until paid_through. */
 export async function cancelSubscription(db: Db, user: AuthUser) {
-  const s = await liveSubscription(db, user.id);
+  const s = await withProviderLink(db, await liveSubscription(db, user.id));
   if (!s || s.status === 'non_renewing') throw new HttpError(409, s ? 'Automatic renewal is already off.' : 'You have no membership to cancel.');
   if (!s.subscription_code || !s.email_token) throw new HttpError(409, 'Your subscription is still being set up with the payment provider. Please try again in a few minutes.');
   try { await disableSubscription(s.subscription_code, s.email_token); }
@@ -456,7 +469,7 @@ export async function cancelSubscription(db: Db, user: AuthUser) {
 
 /** Turns renewal back on before the paid period ends. */
 export async function resumeSubscription(db: Db, user: AuthUser) {
-  const s = await liveSubscription(db, user.id);
+  const s = await withProviderLink(db, await liveSubscription(db, user.id));
   if (!s || s.status !== 'non_renewing') throw new HttpError(409, 'There is no cancelled membership to resume.');
   if (!s.paid_through || new Date(s.paid_through) <= new Date()) throw new HttpError(409, 'This membership has already ended. Join again from the membership page.');
   if (!s.subscription_code || !s.email_token) throw new HttpError(409, 'Your subscription is still being set up with the payment provider.');
@@ -472,7 +485,7 @@ export async function resumeSubscription(db: Db, user: AuthUser) {
 
 /** A short-lived Paystack page where the member updates the card used for renewals. */
 export async function manageLink(db: Db, user: AuthUser) {
-  const s = await liveSubscription(db, user.id);
+  const s = await withProviderLink(db, await liveSubscription(db, user.id));
   if (!s?.subscription_code) throw new HttpError(409, s ? 'Your subscription is still being set up with the payment provider.' : 'You have no membership to manage.');
   try { return { link: await subscriptionManageLink(s.subscription_code) }; }
   catch { throw new HttpError(503, 'The payment provider could not be reached. Please try again shortly.'); }

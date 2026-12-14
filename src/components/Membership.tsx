@@ -22,7 +22,7 @@ function TierCard({ tier, price, approx, billed, cardRef }: { tier: Tier; price:
     setBusy(true); setError('');
     try {
       const r = await startCheckout(tier.id, !!user);
-      if (r.kind === 'unavailable') setError('Checkout is unavailable right now. Please try again shortly.');
+      if (r.kind === 'unavailable') setError('Checkout couldn’t be started right now. Please try again shortly.');
       if (r.kind === 'waitlist' || r.kind === 'unavailable') setBusy(false); // a redirect leaves the page busy
     } catch (e) { setError(errMsg(e)); setBusy(false); }
   };

@@ -366,3 +366,26 @@ describe('admin view', () => {
     expect((await A('GET', '/api/admin/memberships/billing')).status).toBe(403);
   });
 });
+
+describe('a subscription Paystack creates after the member has returned (no subscription.create webhook)', () => {
+  it('is linked from Paystack when the member next manages it, so cancel, resume and card updates work without a webhook', async () => {
+    const C = agent(); const userC = (await signIn(C, 'sub-c@test.dev')).id;
+    const r = await C('POST', '/api/membership/subscribe', { tier: 'arc' }); expect(r.status).toBe(200);
+    const code = fake.payInitial(r.json.reference);
+    const late = fake.subs.get(code)!; fake.subs.delete(code); // Paystack has charged but not created the subscription yet
+    const v = await C('GET', `/api/membership/verify?reference=${r.json.reference}`);
+    expect(v.json).toMatchObject({ result: 'paid', tier: 'arc', token_balance: 2 });
+    expect((await db.one('select subscription_code from membership_subscriptions where user_id = $1 and status = $2', [userC, 'active'])).subscription_code).toBeNull();
+    // still not at Paystack: refused clearly, nothing changed
+    expect((await C('POST', '/api/membership/cancel')).status).toBe(409);
+    expect((await db.one(`select status from membership_subscriptions where user_id = $1 and status = 'active'`, [userC]))).toBeTruthy();
+    // Paystack now has it; no webhook arrives, the next action links it from Paystack's own API and proceeds
+    fake.subs.set(code, late);
+    const link = await C('POST', '/api/membership/manage-link'); expect(link.status).toBe(200);
+    const s = await db.one('select subscription_code, email_token from membership_subscriptions where user_id = $1 and status = $2', [userC, 'active']);
+    expect(s.subscription_code).toBe(code); expect(s.email_token).toBe(late.token);
+    expect((await C('POST', '/api/membership/cancel')).json).toMatchObject({ status: 'non_renewing' });
+    expect((await C('POST', '/api/membership/resume')).json).toMatchObject({ status: 'active' });
+    expect(await balance(userC)).toBe(2); // linking never credits anything
+  });
+});

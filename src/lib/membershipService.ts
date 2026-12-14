@@ -9,11 +9,12 @@ import { api } from './api';
  * Prices in naira come from the Paystack plans themselves, never from the browser.
  */
 export type PlanInfo = { tier: 'arc' | 'crest'; amount_kobo: number; currency: 'NGN'; interval: 'monthly' };
-export type Plans = { billing: 'waitlist' | 'subscription'; available: boolean; test_mode?: boolean; plans: PlanInfo[] };
+/** `failed` = the plans could not be loaded (network, server error, rate limit). It is NOT the waitlist and must never be shown as "not open yet". */
+export type Plans = { billing: 'waitlist' | 'subscription'; available: boolean; test_mode?: boolean; failed?: boolean; plans: PlanInfo[] };
 let plansCache: Promise<Plans> | null = null;
-const WAITLIST: Plans = { billing: 'waitlist', available: false, plans: [] };
+const FAILED: Plans = { billing: 'waitlist', available: false, failed: true, plans: [] };
 export function getPlans(force = false): Promise<Plans> {
-  if (!plansCache || force) plansCache = api('/membership/plans').catch(() => { plansCache = null; return WAITLIST; });
+  if (!plansCache || force) plansCache = api('/membership/plans').catch(() => { plansCache = null; return FAILED; });
   return plansCache!;
 }
 export const formatNaira = (kobo: number) => `₦${(kobo / 100).toLocaleString('en-NG', { maximumFractionDigits: 2 })}`;
@@ -21,7 +22,8 @@ export const formatNaira = (kobo: number) => `₦${(kobo / 100).toLocaleString('
 export type CheckoutOutcome = { kind: 'waitlist'; tier: TierId } | { kind: 'signin'; tier: TierId } | { kind: 'redirect'; url: string } | { kind: 'unavailable'; tier: TierId };
 
 export async function startCheckout(tier: TierId, signedIn: boolean): Promise<CheckoutOutcome> {
-  const p = await getPlans();
+  const p = await getPlans(true); // ask again: a click must reflect the server's current state, not a cached failure
+  if (p.failed) return { kind: 'unavailable', tier };
   if (p.billing !== 'subscription') {
     window.dispatchEvent(new CustomEvent('membership:waitlist', { detail: { tier } }));
     return { kind: 'waitlist', tier };

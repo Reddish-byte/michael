@@ -55,6 +55,7 @@ function Join({ plans, tier: wanted, restart }: { plans: Plans; tier?: string | 
     try { const r = await subscribe(tier, restart); location.assign(r.authorization_url); }
     catch (e) { toast(errMsg(e), true); setBusy(''); }
   };
+  if (plans.failed) return <p className="small" role="alert">Membership plans couldn’t be loaded. Check your connection and reload the page.</p>;
   if (plans.billing !== 'subscription') return <p className="small muted">Memberships aren’t open for payment yet. <Link className="link" to="/#membership">Join the waitlist</Link>.</p>;
   if (!plans.available) return <p className="small muted">Membership checkout is unavailable right now. Please try again later.</p>;
   return (
