@@ -8,6 +8,7 @@ import { storeAsset, rejectOversizedUpload, boundedUpload } from './client';
 import { analyseScopeChange, customerRevision, customerRevisionAnalysis } from '../lib/scope';
 import { loadCatalogue } from '../lib/quote';
 import { totalsFromLines } from '../../shared/pricing';
+import { refundTokenForRevision, spendToken } from '../lib/membership';
 
 export function projectRoutes(db: Db) {
   const r = Router();
@@ -30,7 +31,7 @@ export function projectRoutes(db: Db) {
       db.query<any>(`select q.id, q.version, q.kind, q.status, q.title, q.total_kobo, q.deposit_kobo, q.balance_kobo, q.deposit_pct, q.scope, q.deliverables, q.timeline_weeks, q.accepted_at from quotations q where q.enquiry_id = $1 and q.status = 'accepted' order by q.version`, [p.enquiry_id]),
       db.query('select id, kind, amount_kobo, status, reference, paid_at, receipt_no, quotation_id from payments where enquiry_id = $1 order by created_at', [p.enquiry_id]),
       db.query('select id, original_name, category, description, mime, size, scan_status, kind, created_at, user_id from uploaded_assets where (project_id = $1 or enquiry_id = $2) and kind <> $3 order by created_at desc', [p.id, p.enquiry_id, 'message']),
-      db.query('select id, description, classification, analysis, status, change_quotation_id, created_at from revision_requests where project_id = $1 order by created_at desc', [p.id]),
+      db.query('select id, description, classification, analysis, status, change_quotation_id, change_token, created_at from revision_requests where project_id = $1 order by created_at desc', [p.id]),
       db.one('select name, email from users where id = $1', [p.user_id]),
     ]);
     const agreements: any[] = [];
@@ -86,15 +87,23 @@ export function projectRoutes(db: Db) {
   r.post('/:id/revisions', rateLimit('rev', 30, 3_600_000, (q) => q.user!.id), async (req, res) => {
     const p = await ownedProject(db, req.params.id, req.user!);
     if (req.user!.role === 'admin') throw new HttpError(403, 'Revision requests come from the client.');
-    const b = parse(z.object({ description: z.string().trim().min(10).max(5000), attachment_id: z.string().uuid().optional() }), req.body);
+    // use_token: the client explicitly chose to pay for this change with one change token. Never assumed.
+    const b = parse(z.object({ description: z.string().trim().min(10).max(5000), attachment_id: z.string().uuid().optional(), use_token: z.boolean().optional() }), req.body);
     const acc = await db.one<any>(`select assessment_id from quotations where enquiry_id = $1 and kind='original' and status='accepted'`, [p.enquiry_id]);
     const confirmed = new Set((await db.query<any>(`select key from requirements where assessment_id = $1 and status = 'confirmed'`, [acc?.assessment_id ?? null])).map((x: any) => x.key));
     const analysis = analyseScopeChange(b.description, confirmed, await loadCatalogue(db));
-    const rv = await db.one<any>('insert into revision_requests (project_id, user_id, description, classification, analysis, attachment_id) values ($1,$2,$3,$4,$5::jsonb,$6) returning id, classification, analysis',
-      [p.id, req.user!.id, b.description, analysis.classification, JSON.stringify(analysis), b.attachment_id ?? null]);
-    await notifyAdmins(db, 'revision', `Revision request on ${p.ref}`, `${analysis.classification.replace('_', ' ')}`, `/admin/projects/${p.id}`);
+    // The request and the token deduction commit together or not at all: no token is taken for a request that was not saved,
+    // and a request marked as token-paid always has its ledger entry.
+    const { rv, tokenBalance } = await db.tx(async (q) => {
+      const rv = (await q.one<any>('insert into revision_requests (project_id, user_id, description, classification, analysis, attachment_id, change_token) values ($1,$2,$3,$4,$5::jsonb,$6,$7) returning id, classification, analysis, change_token',
+        [p.id, req.user!.id, b.description, analysis.classification, JSON.stringify(analysis), b.attachment_id ?? null, b.use_token ? 'spent' : null]))!;
+      const tokenBalance = b.use_token ? await spendToken(q, req.user!.id, rv.id) : undefined;
+      if (b.use_token) await audit(q, req.user, 'change_token.spend', 'revision', rv.id, { project: p.id });
+      return { rv, tokenBalance };
+    });
+    await notifyAdmins(db, 'revision', `Revision request on ${p.ref}${rv.change_token ? ' (change token used)' : ''}`, `${analysis.classification.replace('_', ' ')}`, `/admin/projects/${p.id}`);
     // The creator is the customer: they get the same allow-listed view as everywhere else, never the internal analysis.
-    res.status(201).json({ id: rv.id, classification: rv.classification, analysis: customerRevisionAnalysis(rv.analysis) });
+    res.status(201).json({ id: rv.id, classification: rv.classification, change_token: rv.change_token ?? null, ...(tokenBalance !== undefined ? { token_balance: tokenBalance } : {}), analysis: customerRevisionAnalysis(rv.analysis) });
   });
 
   // ── Admin-only project control
@@ -125,8 +134,12 @@ export function projectRoutes(db: Db) {
     const b = parse(z.object({ status: z.enum(['accepted', 'declined', 'done']).optional(), classification: z.enum(['within_scope', 'scope_change', 'unclear']).optional() }), req.body);
     const rv = await db.one<any>('select rv.*, p.user_id, p.ref, p.id as pid from revision_requests rv join projects p on p.id = rv.project_id where rv.id = $1', [uuidParam(req.params.rid)]);
     if (!rv) throw new HttpError(404, 'Not found');
-    await db.query('update revision_requests set status = coalesce($2,status), classification = coalesce($3,classification) where id = $1', [rv.id, b.status ?? null, b.classification ?? null]);
-    await audit(db, req.user, 'revision.update', 'project', rv.pid, { revision: rv.id, ...b });
+    await db.tx(async (q) => {
+      await q.query('update revision_requests set status = coalesce($2,status), classification = coalesce($3,classification) where id = $1', [rv.id, b.status ?? null, b.classification ?? null]);
+      await audit(q, req.user, 'revision.update', 'project', rv.pid, { revision: rv.id, ...b });
+      // A declined request does not use up the client's change token.
+      if (b.status === 'declined') await refundTokenForRevision(q, rv.id, req.user!, 'Request declined');
+    });
     if (b.status) await notify(db, rv.user_id, 'revision', `Revision request ${b.status}`, rv.ref, `/app/projects/${rv.pid}`, { email: true });
     res.json({ ok: true });
   });
@@ -150,6 +163,8 @@ export function projectRoutes(db: Db) {
         [rv.enquiry_id, v!.v, parent?.id ?? null, 'Change request', rv.description.slice(0, 1000), t.subtotal_kobo, t.total_kobo, JSON.stringify([...a.new_features.map((f) => `Add: ${f.label}`), ...a.removed.map((f) => `Remove: ${f.label}`)]), a.estimated_additional_effort_days, `Generated from revision request. Detection method: ${a.method}. ${a.notes.join(' ')}`, req.user!.id]);
       let i = 0; for (const l of lines) await q.query('insert into quotation_line_items (quotation_id, code, kind, label, qty, unit_price_kobo, total_kobo, effort_days, origin, sort) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)', [n!.id, l.code, l.kind, l.label, l.qty, l.unit_price_kobo, Math.round(l.qty * l.unit_price_kobo), l.effort_days, l.origin, i++]);
       await q.query(`update revision_requests set change_quotation_id = $2, status = 'quoted' where id = $1`, [rv.id, n!.id]);
+      // New work is paid for by the change quotation, so a token spent on this request goes back to the client.
+      await refundTokenForRevision(q, rv.id, req.user!, 'Quoted as new work instead');
       await audit(q, req.user, 'quotation.change_draft', 'quotation', n!.id, { revision: rv.id });
       return n!.id;
     });

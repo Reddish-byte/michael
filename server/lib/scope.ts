@@ -71,5 +71,5 @@ export function customerRevisionAnalysis(a: any) {
   return { new_features: labels(a?.new_features), modified: labels(a?.modified), removed: labels(a?.removed), extra_pages: Number.isInteger(a?.extra_pages) && a.extra_pages > 0 ? Math.min(a.extra_pages, 1000) : 0 };
 }
 export function customerRevision(rv: any) {
-  return { id: rv.id, description: rv.description, classification: rv.classification, status: rv.status, change_quotation_id: rv.change_quotation_id ?? null, created_at: rv.created_at, analysis: customerRevisionAnalysis(rv.analysis) };
+  return { id: rv.id, description: rv.description, classification: rv.classification, status: rv.status, change_quotation_id: rv.change_quotation_id ?? null, change_token: rv.change_token ?? null, created_at: rv.created_at, analysis: customerRevisionAnalysis(rv.analysis) };
 }

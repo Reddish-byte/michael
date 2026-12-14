@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import gsap from 'gsap';
 import { ScrollTrigger } from 'gsap/ScrollTrigger';
 import Lenis from 'lenis';
@@ -7,19 +7,29 @@ import { Atmosphere } from '../components/Atmosphere';
 import { Glass, GlassLink } from '../components/Glass';
 import { TraceDivider, TraceHeading } from '../components/Trace';
 import { ProjectModal } from '../components/ProjectModal';
-import { SiteNav } from '../components/SiteNav';
-import { initialQuality, isCoarse as isCoarseDevice, prefersReducedMotion, useIsMobile, watchPerformance } from '../lib/env';
+import { SOCIAL_LINKS } from '../config/social';
+import { SiteMenu } from '../components/SiteMenu';
+import { useEntered } from '../components/CrestonLoader/Entrance';
+import GradientASCII from '../components/reactbits/GradientASCII.jsx';
+import TextPressure from '../components/reactbits/TextPressure.jsx';
+import TrueFocus from '../components/reactbits/TrueFocus.jsx';
+import { initialQuality, prefersReducedMotion, useIsMobile, watchPerformance } from '../lib/env';
 import { ScriptName } from '../components/ScriptName';
 import { LazyMount } from '../components/LazyMount';
 import { PROJECTS } from '../data/projects';
-import PatternWaves from '../components/reactbits/PatternWaves.jsx';
-import CrystalizedBall from '../components/reactbits/CrystalizedBall.jsx';
-import CircularCarousel from '../components/reactbits/CircularCarousel.jsx';
-import FolderFloat from '../components/reactbits/FolderFloat.jsx';
-import RippleDistortion from '../components/reactbits/RippleDistortion.jsx';
+import { Membership } from '../components/Membership';
 
 gsap.registerPlugin(ScrollTrigger);
 const Showcase = lazy(() => import('../components/Showcase'));
+// Below-the-fold effects are split out of the first download (matter-js, the particle ball, the carousel, the ripple);
+// each renders inside a LazyMount or far down the page, so it loads before the visitor reaches it.
+const CrystalizedBall = lazy(() => import('../components/reactbits/CrystalizedBall.jsx'));
+const CircularCarousel = lazy(() => import('../components/reactbits/CircularCarousel.jsx'));
+const FolderFloat = lazy(() => import('../components/reactbits/FolderFloat.jsx'));
+const RippleDistortion = lazy(() => import('../components/reactbits/RippleDistortion.jsx'));
+// Below-the-fold effects load only when their section approaches the viewport (LazyMount), keeping the first load light.
+const Heatwave = lazy(() => import('../components/reactbits/Heatwave.jsx'));
+const BusinessGallery = lazy(() => import('../components/BusinessGallery').then((m) => ({ default: m.BusinessGallery })));
 
 const BUILD = [
   { art: 'frontend', n: '01', t: 'Frontend engineering', d: 'Interfaces that feel physical — typography, motion and 3D engineered to stay fast on a phone. React and TypeScript, built mobile-first.', tag: 'React · TypeScript · GSAP · Three.js' },
@@ -41,13 +51,17 @@ const TRUST = [
 
 const ASSET_TYPES = ['Logos', 'Brand guidelines', 'Photos', 'Videos', 'Documents', 'Screenshots', 'Design references'];
 
+/** Hero light-field shape. `eclipse` echoes the Creston dot; `horizon` is the alternative. */
+const HERO_SHAPE: 'eclipse' | 'horizon' = 'eclipse';
+
 const TECH = ['React', 'TypeScript', 'OGL (WebGL)', 'Matter.js', 'Three.js', 'React Three Fiber', 'Drei', 'GSAP', 'ScrollTrigger', 'Motion', 'Lenis', 'Node.js', 'Express', 'PostgreSQL', 'Zod', 'Paystack', 'Claude API'];
 
 export default function Portfolio() {
   const mobile = useIsMobile(); const nav = useNavigate(); const [quality, setQuality] = useState(initialQuality()); const heroRef = useRef<HTMLElement>(null);
   const reelItems = PROJECTS.filter((p) => p.preview).map((p) => ({ src: p.preview!, alt: `Screenshot of ${p.title}`, title: p.title, subtitle: p.kind, id: p.id }));
   const [open, setOpen] = useState<number | null>(null);
-  const [phase, setPhase] = useState(prefersReducedMotion() ? 5 : 0);
+  // The entrance (CrestonLoader) replaces the old timed intro: once it has finished, everything is live.
+  const entered = useEntered(); const phase = entered ? 5 : 0;
   const [labKey, setLabKey] = useState(0);
   const lenis = useRef<Lenis | null>(null);
   const buildWrap = useRef<HTMLDivElement>(null); const buildTrack = useRef<HTMLDivElement>(null);
@@ -55,28 +69,14 @@ export default function Portfolio() {
   // Frame-rate guard: if the device struggles, drop to the light version (no extra WebGL, blur or trails).
   useEffect(() => watchPerformance(() => setQuality('low')), []);
 
-  // Hero parallax: the picture drifts against the headline behind it (CSS variables only; no layout work).
+  // Smooth scroll, synced with ScrollTrigger. Starts after the entrance so the loader's scroll lock holds.
   useEffect(() => {
-    const el = heroRef.current; if (!el || prefersReducedMotion() || isCoarseDevice()) return; let raf = 0;
-    const move = (e: PointerEvent) => { cancelAnimationFrame(raf); raf = requestAnimationFrame(() => { el.style.setProperty('--px', String((e.clientX / innerWidth - 0.5).toFixed(3))); el.style.setProperty('--py', String((e.clientY / innerHeight - 0.5).toFixed(3))); }); };
-    addEventListener('pointermove', move, { passive: true }); return () => { removeEventListener('pointermove', move); cancelAnimationFrame(raf); };
-  }, []);
-
-  // Cinematic opening: environment → light → type → supporting text → navigation.
-  useEffect(() => {
-    if (prefersReducedMotion()) return;
-    const t = [setTimeout(() => setPhase(1), 350), setTimeout(() => setPhase(2), 900), setTimeout(() => setPhase(3), 4300), setTimeout(() => setPhase(4), 5500), setTimeout(() => setPhase(5), 6200)];
-    return () => t.forEach(clearTimeout);
-  }, []);
-
-  // Smooth scroll, synced with ScrollTrigger.
-  useEffect(() => {
-    if (prefersReducedMotion()) return;
+    if (prefersReducedMotion() || !entered) return;
     const l = new Lenis({ lerp: 0.1, wheelMultiplier: 0.95 }); lenis.current = l;
     const tick = (time: number) => l.raf(time * 1000); gsap.ticker.add(tick); gsap.ticker.lagSmoothing(0); l.on('scroll', ScrollTrigger.update);
     const stop = () => l.stop(), go = () => l.start(); addEventListener('modal:open', stop); addEventListener('modal:close', go);
     return () => { gsap.ticker.remove(tick); l.destroy(); lenis.current = null; removeEventListener('modal:open', stop); removeEventListener('modal:close', go); };
-  }, []);
+  }, [entered]);
 
   // Pinned horizontal "What I build" on desktop; native snap scroller on touch/mobile.
   useEffect(() => {
@@ -102,28 +102,61 @@ export default function Portfolio() {
 
   const scrollTo = useCallback((id: string) => { const el = document.getElementById(id); if (!el) return; lenis.current ? lenis.current.scrollTo(el, { offset: -60 }) : el.scrollIntoView({ behavior: 'smooth' }); }, []);
 
+  // Deep links such as /#membership (used from the client portal): scroll there once the page is live.
+  const { hash } = useLocation();
+  useEffect(() => {
+    if (!entered || !hash) return; const id = decodeURIComponent(hash.slice(1));
+    // Sections above the target can still grow for a moment (late fonts and effects), so re-aim once or twice until it lands.
+    const aim = () => scrollTo(id);
+    const settle = () => { const el = document.getElementById(id); if (el && Math.abs(el.getBoundingClientRect().top - 60) > 24) aim(); };
+    const ts = [setTimeout(aim, 120), setTimeout(settle, 1400), setTimeout(settle, 2800)];
+    return () => ts.forEach(clearTimeout);
+  }, [entered, hash, scrollTo]);
+
   return (
     <div className={`portfolio phase-${phase}`}>
       <Atmosphere />
-      <SiteNav live={phase >= 4} onNav={scrollTo} />
+      <SiteMenu onNav={scrollTo} onOpenChange={(o) => (o ? lenis.current?.stop() : lenis.current?.start())} />
 
-      {/* ───────── Hero */}
-      <header className="hero hero--visual" id="top" ref={heroRef}>
-        <div className="hero__light" aria-hidden="true" />
-        <div className="hero__stage">
-          <TraceHeading as="h1" id="tagline" text="Building beyond the expected." variant="single" armed={phase >= 2} className="hero__giant" />
-          <img className="hero__subject" src="/media/art/hero.webp" width="1300" height="1600" fetchPriority="high" decoding="async"
-            alt="An obsidian screen filled with lines of code, circled by gold rings with blocks assembling around it — building digital products." />
+      {/* ───────── Hero: ASCII light field (mounted after the entrance, so its intro plays as the loader leaves),
+           the CRESTON wordmark and the tagline. Text sits on a soft scrim so it stays legible over the animation. */}
+      <header className="hero hero--ascii" id="top" ref={heroRef}>
+        <div className="hero__ascii" aria-hidden="true">
+          {entered && <GradientASCII
+            shape={HERO_SHAPE}
+            colors={['#131316', '#6b604e', '#dcc9a1', '#fff3dc']}
+            characters=" .:-=+xX#@"
+            cellSize={mobile ? 14 : 16}
+            density={mobile ? 0.7 : 0.8}
+            glow={0.3}
+            mouseInteraction
+            clickEffect="wave"
+            intro
+            dpr={mobile ? 1 : 1.5}
+          />}
         </div>
-        <div className="hero__copy">
+        <div className="hero__scrim" aria-hidden="true" />
+        <div className="hero__center">
           <p className="eyebrow hero__eyebrow">Creston — digital studio</p>
+          <h1 className="hero__word">
+            <span className="sr-only">Creston</span>
+            <span className="hero__pressure" aria-hidden="true">
+              <TextPressure text="CRESTON" fontUrl="/fonts/roboto-flex/roboto-flex.css" textColor="#fff3dc" idle="wave" clickRipple minFontSize={48} />
+            </span>
+          </h1>
+          <div className="hero__focus">
+            <p className="sr-only">Building beyond the expected.</p>
+            <div aria-hidden="true">
+              <TrueFocus sentence="Building beyond the expected." focusStyle="brackets" borderColor="#dcc9a1" blurAmount={4} animationDuration={0.5} pauseBetweenAnimations={1.2} />
+            </div>
+          </div>
           <p className="hero__sub">Websites, software, digital products and immersive experiences — designed and engineered end to end.</p>
           <div className="hero__cta">
             <GlassLink to="/start" variant="primary" arrow magnet>Start a project</GlassLink>
-            <button className="btn" onClick={() => scrollTo('work')} data-cursor="action">See the work</button>
+            <button className="btn" onClick={() => scrollTo('membership')} data-cursor="action">See membership</button>
           </div>
         </div>
-        <div className="hero__cue" aria-hidden="true"><span /></div>
+        <button className="hero__cue" onClick={() => scrollTo('work')} aria-label="Scroll to the work"><span /></button>
       </header>
 
       {/* ───────── Frame strip: real frames from real projects */}
@@ -152,7 +185,7 @@ export default function Portfolio() {
             </div>
             {quality === 'high' ? (
               <LazyMount className="about__ball" margin="150px">
-                <CrystalizedBall preset="eclipse" color="#dcc9a1" size={0.82} particleCount={9000} hoverStrength={0.7} />
+                <Suspense fallback={null}><CrystalizedBall preset="eclipse" color="#dcc9a1" size={0.82} particleCount={9000} hoverStrength={0.7} /></Suspense>
               </LazyMount>
             ) : <img className="about__ball about__img" src="/media/art/ai.webp" alt="A network of gold nodes around a dark glass core, symbolising intelligent systems." loading="lazy" decoding="async" width="1100" height="1100" />}
           </div>
@@ -195,9 +228,19 @@ export default function Portfolio() {
           <p className="muted work__note" data-reveal>Real frames from the sites above. Drag, flick or tap a frame to open the project.</p>
         </div>
         <LazyMount className="reel__stage" margin="250px">
-          <CircularCarousel items={reelItems} preset="cylinder" intro="rise" cardWidth={mobile ? 220 : 400} aspectRatio={1.6} gap={mobile ? 18 : 28} speed={9} captions fadeColor="#050506" cornerRadius={14}
-            onItemClick={(_: unknown, i: number) => { const idx = PROJECTS.findIndex((p) => p.id === reelItems[i]?.id); if (idx >= 0) setOpen(idx); }} />
+          <Suspense fallback={null}><CircularCarousel items={reelItems} preset="cylinder" intro="rise" cardWidth={mobile ? 220 : 400} aspectRatio={1.6} gap={mobile ? 18 : 28} speed={9} captions fadeColor="#050506" cornerRadius={14}
+            onItemClick={(_: unknown, i: number) => { const idx = PROJECTS.findIndex((p) => p.id === reelItems[i]?.id); if (idx >= 0) setOpen(idx); }} /></Suspense>
         </LazyMount>
+      </section>
+
+      {/* ───────── Built for business: the kinds of sites clients come for (the real projects are above) */}
+      <section className="sec biz" id="business">
+        <div className="wrap">
+          <p className="eyebrow" data-reveal>For your business</p>
+          <TraceHeading id="business" text="Built for business." variant="dual" className="sec__h" />
+          <p className="muted work__note" data-reveal>The kinds of sites I build for clients. Open one to start yours.</p>
+          <LazyMount className="biz__stage" margin="300px"><Suspense fallback={null}><BusinessGallery /></Suspense></LazyMount>
+        </div>
       </section>
 
       {/* ───────── Technical capabilities */}
@@ -227,7 +270,7 @@ export default function Portfolio() {
           </div>
           <button className="btn btn--sm lab__replay" onClick={() => setLabKey((k) => k + 1)} data-cursor="action">Replay</button>
           {quality !== 'low' && <LazyMount className="lab__ripple glass glass--lg" margin="150px">
-            <RippleDistortion src="/media/poshgalleria-hero.jpg" brushSize={170} strength={0.18} swirl={1} rings={4} grayscale tint="#dcc9a1" tintAmount={0.35} glint={0.5} quality="low" />
+            <Suspense fallback={null}><RippleDistortion src="/media/poshgalleria-hero.jpg" brushSize={170} strength={0.18} swirl={1} rings={4} grayscale tint="#dcc9a1" tintAmount={0.35} glint={0.5} quality="low" /></Suspense>
             <span className="lab__ripple-cap mono">Ripple distortion — move across a real project frame</span>
           </LazyMount>}
         </div>
@@ -241,9 +284,14 @@ export default function Portfolio() {
         </div>
       </section>
 
-      {/* ───────── Contact */}
+      {/* ───────── Membership: Dot / Arc / Crest */}
+      <Membership />
+
+      {/* ───────── Contact: the closing call to action, with heat rising toward the buttons */}
       <section className="sec contact" id="contact">
-        {quality === 'high' && <LazyMount className="contact__waves" margin="100px"><PatternWaves preset="silk" color="#e8dcc4" backgroundColor="transparent" fade="edges" fadeSize={0.7} opacity={0.35} spacing={12} speed={0.25} cursorSize={60} cursorStrength={0.5} /></LazyMount>}
+        {quality !== 'low' && <LazyMount className="contact__heat" margin="150px">
+          <Suspense fallback={null}><Heatwave colors={['#050506', '#2a2620', '#6b604e', '#dcc9a1', '#fff3dc']} source="bottom" spread={1.2} heat={1} speed={0.8} fade={0.4} grain={0.2} opacity={0.75} mouseInteraction clickWave dpr={mobile ? 1 : 1.5} /></Suspense>
+        </LazyMount>}
         <div className="wrap contact__inner">
           <TraceHeading id="contact" text="Let’s build something." variant="dual" className="sec__h sec__h--xl" />
           <p className="lead" data-reveal>Create a private account in seconds, answer a few guided questions, and receive a considered quotation — not a template.</p>
@@ -255,8 +303,8 @@ export default function Portfolio() {
               <p className="tiny muted">Hover or tap the folder, then pick an asset type to begin.</p>
             </div>
             <div className="assets__folder">
-              <FolderFloat items={ASSET_TYPES} label="Your assets" sublabel="Upload any time" trigger="hover" physics={quality !== 'low'} drift={0.5} onSelect={() => nav('/start')}
-                folderColor="#1d1d22" frontColor="#2b2b32" paperColor="#dcc9a1" itemColor="#f4f2ec" itemTextColor="#101012" labelColor="#f4f2ec" width={250} height={170} spread={170} lift={30} />
+              <Suspense fallback={null}><FolderFloat items={ASSET_TYPES} label="Your assets" sublabel="Upload any time" trigger="hover" physics={quality !== 'low'} drift={0.5} onSelect={() => nav('/start')}
+                folderColor="#1d1d22" frontColor="#2b2b32" paperColor="#dcc9a1" itemColor="#f4f2ec" itemTextColor="#101012" labelColor="#f4f2ec" width={250} height={170} spread={170} lift={30} /></Suspense>
             </div>
           </div>
           <div className="hero__cta" data-reveal>
@@ -265,7 +313,9 @@ export default function Portfolio() {
           </div>
         </div>
         <div className="wrap signoff" aria-hidden="true"><ScriptName text="Michael" /></div>
-        <footer className="foot"><span>© {new Date().getFullYear()} Creston · Michael</span><span className="mono muted">Built on the platform you’re looking at.</span></footer>
+        <footer className="foot"><span>© {new Date().getFullYear()} Creston · Michael</span>
+          {SOCIAL_LINKS.length > 0 && <nav className="foot__social" aria-label="Creston on social media">{SOCIAL_LINKS.map((s) => (
+            <a key={s.link} href={s.link} target="_blank" rel="noopener noreferrer" aria-label={`${s.label} (opens in a new tab)`}>{s.icon}<span>{s.label}</span></a>))}</nav>}<span className="mono muted">Built on the platform you’re looking at.</span></footer>
       </section>
 
       <ProjectModal index={open} onClose={() => setOpen(null)} />

@@ -100,3 +100,13 @@ Nothing is deleted. Back up the database first as you would before any deploy.
 `server/migrations/003_ai_usage_and_quote_notes.sql` is additive: it creates `ai_usage` (accounting metadata only), adds `quotations.client_notes` (the only quotation note customers see) and a trigger that freezes it once a quotation is issued. The existing `quotations.notes` becomes **internal only** — customers previously received it, including generated analysis text. Existing quotations keep their internal notes and have no client note; if you relied on `notes` being shown to a client, re-state it in the new "Note shown to the client" field when you next create a version. Nothing is deleted.
 
 `server/migrations/004_ai_provider_gemini.sql` (also additive) records the switch of AI provider to Google Gemini: it only changes the default of `ai_usage.provider` to `gemini` and adds column comments. No data is touched.
+
+`server/migrations/005_membership_and_change_tokens.sql` (additive; nothing existing is changed or removed) adds membership tiers and change tokens:
+- `memberships`: one row per client, created on first use (tier `dot` by default). `token_balance` has a database check that it can never be negative.
+- `change_token_ledger`: an append-only record of every credit and debit (monthly refill, admin grant or removal, spend, refund), with the balance after each one. A trigger refuses any update or delete, and unique indexes allow at most one spend and one refund per revision request.
+- `revision_requests.change_token`: a nullable column recording whether a token was spent on (or refunded for) that request.
+- `membership_waitlist`: Arc and Crest sign-ups, one per email and tier.
+
+Billing is not live: tiers are set by an administrator in the project portal, and Arc/Crest only collect waitlist sign-ups. Paystack is not involved. Verified on PostgreSQL 16 by `tests/membership.test.ts` (including concurrent spends); not yet run on the Truehost PostgreSQL 13 server.
+
+The membership section's currency selector uses `GET /api/rates`, which the server fetches from `open.er-api.com` at most every 12 hours (5-second timeout, cached, and the previous rates are kept if the source fails). If outbound HTTPS to that host is blocked, prices simply show in US dollars; nothing else is affected. The browser never contacts the rates source, so the Content Security Policy is unchanged.

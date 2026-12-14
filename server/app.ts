@@ -9,6 +9,7 @@ import { authRoutes, meRoutes } from './routes/auth';
 import { clientRoutes } from './routes/client';
 import { adminRoutes } from './routes/admin';
 import { projectRoutes } from './routes/projects';
+import { membershipAdminRoutes, membershipRoutes } from './routes/membership';
 import { acceptWebhook } from './lib/webhooks';
 
 export function createApp(db: Db) {
@@ -38,8 +39,10 @@ export function createApp(db: Db) {
   });
   app.use('/api/auth', authRoutes(db));
   app.use('/api/me', meRoutes(db));
+  app.use('/api/admin/memberships', membershipAdminRoutes(db));
   app.use('/api/admin', adminRoutes(db));
   app.use('/api/projects', projectRoutes(db));
+  app.use('/api', membershipRoutes(db));
   app.use('/api', clientRoutes(db));
   app.use('/api', (_req, _res, next) => next(new HttpError(404, 'Not found')));
 

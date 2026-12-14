@@ -75,13 +75,13 @@ describe('Exposure 1 — revision analysis: customers get an explicit allow-list
   });
   it('the project response gives the customer exactly the allow-listed revision view (and still shows what they asked for)', async () => {
     const rv = (await A('GET', `/api/projects/${pid}`)).json.revisions[0];
-    expect(Object.keys(rv).sort()).toEqual(['analysis', 'change_quotation_id', 'classification', 'created_at', 'description', 'id', 'status']);
+    expect(Object.keys(rv).sort()).toEqual(['analysis', 'change_quotation_id', 'change_token', 'classification', 'created_at', 'description', 'id', 'status']);
     expect(Object.keys(rv.analysis).sort()).toEqual(['extra_pages', 'modified', 'new_features', 'removed']); expect(rv.classification).toBe('scope_change'); expect(rv.description).toMatch(/WhatsApp/);
     expect(rv.analysis.new_features.some((f: any) => /whatsapp/i.test(f.label))).toBe(true); expect(rv.analysis.extra_pages).toBe(2); for (const f of rv.analysis.new_features) expect(Object.keys(f)).toEqual(['label']);
   });
   it('the response to creating a revision is allow-listed too (the creator is the customer)', async () => {
     const r = await A('POST', `/api/projects/${pid}/revisions`, { description: 'Could you also add a Spanish version of the menu page?' });
-    expect(r.status).toBe(201); expect(Object.keys(r.json).sort()).toEqual(['analysis', 'classification', 'id']); expect(Object.keys(r.json.analysis).sort()).toEqual(['extra_pages', 'modified', 'new_features', 'removed']);
+    expect(r.status).toBe(201); expect(Object.keys(r.json).sort()).toEqual(['analysis', 'change_token', 'classification', 'id']); expect(Object.keys(r.json.analysis).sort()).toEqual(['extra_pages', 'modified', 'new_features', 'removed']);
     for (const k of FORBIDDEN_KEYS) expect(keysDeep(r.json).has(k)).toBe(false);
   });
   it('administrators keep the full analysis they need (catalogue keys, estimates, notes, detection method, future fields)', async () => {

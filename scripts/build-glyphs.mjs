@@ -17,6 +17,7 @@ const HEADINGS = {
   trust: [['Built to', 'be trusted.'], ['Built to', 'be trusted.']],
   lab: [['The lab'], ['The lab']],
   reel: [['The reel'], ['The reel']],
+  business: [['Built for', 'business.'], ['Built for', 'business.']],
   tech: [['Technology'], ['Technology']],
   contact: [['Let’s build', 'something.'], ['Let’s build', 'something.']],
   start: [['Start a', 'project.'], ['Start a', 'project.']],

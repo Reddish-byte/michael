@@ -123,3 +123,4 @@
 details.fold > summary { cursor: pointer; font-weight: 600; list-style: none; display: flex; justify-content: space-between; padding: 6px 0; } details.fold > summary::after { content: '+'; color: var(--faint); } details.fold[open] > summary::after { content: '–'; }
 ul.clean { margin: 0; padding-left: 18px; color: var(--muted); display: grid; gap: 5px; font-size: 14.5px; }
 .pagehead { display: flex; flex-direction: column; gap: 8px; } .pagehead .trace { max-width: 640px; }
+.entrance-content { display: contents; }

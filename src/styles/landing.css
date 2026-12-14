@@ -10,7 +10,7 @@
 .atmos__pool { position: absolute; inset: 0; background: radial-gradient(520px 420px at var(--lx, 50%) var(--ly, 30%), rgba(255, 243, 220, 0.075), transparent 70%); opacity: 0; transition: opacity 2.4s var(--ease); }
 .phase-1 .atmos__pool, .phase-2 .atmos__pool, .phase-3 .atmos__pool, .phase-4 .atmos__pool, .phase-5 .atmos__pool { opacity: 1; }
 .atmos__vignette { position: absolute; inset: 0; background: radial-gradient(ellipse at center, transparent 40%, rgba(0, 0, 0, 0.65) 100%); }
-.portfolio > *:not(.atmos):not(.nav):not(.sheet):not(.pm) { position: relative; z-index: 1; }
+.portfolio > *:not(.atmos):not(.nav):not(.sheet):not(.pm):not(.site-menu) { position: relative; z-index: 1; }
 
 /* Cursor */
 .has-cursor, .has-cursor * { cursor: none !important; }

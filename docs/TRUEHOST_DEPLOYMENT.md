@@ -24,7 +24,7 @@ deployment on a staging subdomain with Paystack in **test mode** only.
 | **ModSecurity rules** | ask Truehost, then test (section 7) | Rules can block JSON API calls or Paystack webhooks. |
 | **Idle stop** | ask Truehost | Whether, and after how long, an app with no traffic is stopped (section 6). |
 | **Process, memory and connection limits** | ask Truehost | Several processes multiply rate limits and database connections. |
-| **Outbound HTTPS** to `api.paystack.co`, `api.resend.com`, `<account>.r2.cloudflarestorage.com` | ask Truehost, then test (section 7) | Some shared hosts restrict outgoing connections. |
+| **Outbound HTTPS** to `api.paystack.co`, `api.resend.com`, `<account>.r2.cloudflarestorage.com` (and optionally `open.er-api.com` for membership currency display) | ask Truehost, then test (section 7) | Some shared hosts restrict outgoing connections. Without the rates host, membership prices show in USD only. |
 | **Cron jobs** | cPanel → *Cron Jobs* | Keeps the background work running (section 6). |
 | **Backups include PostgreSQL** | cPanel → *Backup* | You need a restorable database backup before real clients use the site. |
 
