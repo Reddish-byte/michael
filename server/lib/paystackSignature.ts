@@ -8,9 +8,12 @@ export type SigFailure =
   | 'mismatch'
   | 'no_secret';
 
+/** Non-secret facts about a rejected header, for operator diagnostics (key IDs identify a secret; they are not the secret). */
+export type SigDetail = { keyIds?: string[]; skewSeconds?: number; skippedEntries?: number };
+
 export type SigResult =
   | { ok: true }
-  | { ok: false; reason: SigFailure };
+  | { ok: false; reason: SigFailure; detail?: SigDetail };
 
 export type ParsedSignature = {
   t: number;
@@ -18,15 +21,24 @@ export type ParsedSignature = {
     keyId: string;
     signature: string;
   }>;
+  /** v1 entries that could not be read (ignored, as long as at least one readable entry remains). */
+  skipped: number;
 };
+
+/** Paystack names the signing secret in each v1 entry ("v1=key_id:signature"). Its exact form is not part of the security check, so any
+ *  plain token is accepted (Creston has seen whk_…); the signature itself must still be a SHA-512 hex digest that matches. */
+const KEY_ID = /^[^\s,:=]{1,128}$/;
+const SIGNATURE = /^[0-9a-f]{128}$/i;
 
 /**
  * Parses Paystack's current webhook signature header.
  *
  * Expected format:
- * t=unix_timestamp,v1=whk_key_id:128_character_hex_signature
+ * t=unix_timestamp,v1=key_id:128_character_hex_signature
  *
- * Multiple v1 entries are supported during key rotation.
+ * Multiple v1 entries are supported during key rotation. An unreadable v1 entry is skipped rather than failing the whole header, so one
+ * unexpected entry cannot block a delivery that also carries a valid signature. A missing or repeated timestamp, or no readable v1 entry
+ * at all, still makes the header malformed. Other keys (e.g. a future v2) are ignored.
  */
 export function parseSignatureHeader(
   header: string,
@@ -34,6 +46,7 @@ export function parseSignatureHeader(
   let t: number | null = null;
 
   const v1: ParsedSignature['v1'] = [];
+  let skipped = 0;
 
   for (const part of header.split(',')) {
     const i = part.indexOf('=');
@@ -54,17 +67,12 @@ export function parseSignatureHeader(
 
     if (key === 'v1') {
       const separator = value.indexOf(':');
+      const keyId = separator < 0 ? '' : value.slice(0, separator);
+      const signature = separator < 0 ? '' : value.slice(separator + 1);
 
-      if (separator < 0) return null;
-
-      const keyId = value.slice(0, separator);
-      const signature = value.slice(separator + 1);
-
-      if (
-        !/^whk_[^\s,:]+$/.test(keyId) ||
-        !/^[0-9a-f]{128}$/i.test(signature)
-      ) {
-        return null;
+      if (!KEY_ID.test(keyId) || !SIGNATURE.test(signature)) {
+        skipped += 1;
+        continue;
       }
 
       v1.push({
@@ -78,7 +86,7 @@ export function parseSignatureHeader(
     return null;
   }
 
-  return { t, v1 };
+  return { t, v1, skipped };
 }
 
 /**
@@ -149,8 +157,10 @@ export function verifyPaystackV1(
 
   const nowS = Math.floor((opts.nowMs ?? Date.now()) / 1000);
 
+  const keyIds = [...new Set(parsed.v1.map((e) => e.keyId))].slice(0, 5);
+
   if (Math.abs(nowS - parsed.t) > opts.toleranceSeconds) {
-    return { ok: false, reason: 'stale' };
+    return { ok: false, reason: 'stale', detail: { keyIds, skewSeconds: nowS - parsed.t, skippedEntries: parsed.skipped } };
   }
 
   let matched = false;
@@ -167,7 +177,7 @@ export function verifyPaystackV1(
 
   return matched
     ? { ok: true }
-    : { ok: false, reason: 'mismatch' };
+    : { ok: false, reason: 'mismatch', detail: { keyIds, skippedEntries: parsed.skipped } };
 }
 
 /**

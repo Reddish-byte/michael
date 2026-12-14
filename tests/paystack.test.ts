@@ -629,3 +629,96 @@ describe('sandbox evidence report', () => {
     expect(check(rep, 'webhook_signature_real_event').detail).toContain('v1');
   });
 });
+
+// ═════════════════════════════════════ Paystack-Signature: key IDs, unreadable entries, rotation, header precedence, diagnostics
+describe('Paystack-Signature compatibility (both signature methods)', () => {
+  const raw = Buffer.from('{"event":"charge.success","data":{"reference":"R2","amount":250}}');
+  const opts = { toleranceSeconds: 300 };
+  const now = () => Math.floor(Date.now() / 1000);
+
+  it('accepts any key ID that Paystack names, not only whk_… (the signature is what is checked)', () => {
+    const t = now(); const sig = computeV1(WH, t, raw);
+    for (const id of ['whk_live01', 'key_9f2a', 'sk2', 'ws-ABC_123']) expect(verifyPaystackV1(raw, `t=${t},v1=${id}:${sig}`, WH, opts).ok, id).toBe(true);
+    // a key ID never makes a wrong signature valid
+    expect(verifyPaystackV1(raw, `t=${t},v1=key_9f2a:${'c'.repeat(128)}`, WH, opts)).toMatchObject({ ok: false, reason: 'mismatch' });
+  });
+  it('skips an unreadable v1 entry instead of failing a delivery that also carries a valid signature', () => {
+    const t = now(); const sig = computeV1(WH, t, raw);
+    const header = `t=${t},v1=whk_old:not-hex,v1=whk_new:${sig},v2=future-scheme`;
+    expect(verifyPaystackV1(raw, header, WH, opts).ok).toBe(true);
+    expect(parseSignatureHeader(header)).toMatchObject({ t, skipped: 1, v1: [{ keyId: 'whk_new', signature: sig }] });
+    // nothing readable, no timestamp, or a repeated timestamp: still malformed
+    expect(verifyPaystackV1(raw, `t=${t},v1=whk_old:not-hex,v1=${sig}`, WH, opts)).toMatchObject({ ok: false, reason: 'malformed' });
+    expect(verifyPaystackV1(raw, `v1=whk_new:${sig}`, WH, opts)).toMatchObject({ ok: false, reason: 'malformed' });
+    expect(verifyPaystackV1(raw, `t=${t},t=${t + 1},v1=whk_new:${sig}`, WH, opts)).toMatchObject({ ok: false, reason: 'malformed' });
+  });
+  it('secret rotation: a two-signature header verifies under every server configuration that holds either secret', () => {
+    const OLD = 'whsec_' + 'rotating_out_secret'; const NEW = 'whsec_' + 'rotating_in_secret'; const t = now();
+    const header = `t=${t},v1=whk_out:${computeV1(OLD, t, raw)},v1=whk_in:${computeV1(NEW, t, raw)}`;
+    for (const secrets of [[OLD], [NEW], [NEW, OLD], [OLD, NEW]]) expect(verifyPaystackV1(raw, header, secrets, opts).ok, secrets.join('+')).toBe(true);
+    expect(verifyPaystackV1(raw, header, ['whsec_' + 'unrelated'], opts)).toMatchObject({ ok: false, reason: 'mismatch' });
+    // after Paystack stops signing with the old secret, a server still holding only the old one rejects
+    expect(verifyPaystackV1(raw, `t=${t},v1=whk_in:${computeV1(NEW, t, raw)}`, [OLD], opts)).toMatchObject({ ok: false, reason: 'mismatch' });
+  });
+  it('raw-body binding holds for both methods (whitespace, trailing newline, key order)', () => {
+    const t = now(); const v1 = `t=${t},v1=whk_k:${computeV1(WH, t, raw)}`; const legacy = crypto.createHmac('sha512', SK).update(raw).digest('hex');
+    const variants = [Buffer.concat([raw, Buffer.from('\n')]), Buffer.from(JSON.stringify(JSON.parse(raw.toString()))), Buffer.from('{"data":{"reference":"R2","amount":250},"event":"charge.success"}')];
+    for (const v of variants) {
+      if (v.equals(raw)) continue;
+      expect(verifyPaystackV1(v, v1, WH, opts).ok).toBe(false);
+      expect(verifyLegacyPaystackSignature(v, legacy, SK)).toBe(false);
+    }
+    expect(verifyLegacyPaystackSignature(raw, legacy, WH)).toBe(false); // the old header is keyed with the API secret key, not the signing secret
+  });
+  it('rejections carry non-secret details only: key IDs and clock difference, never a signature', () => {
+    const t = now() - 1000; const sig = computeV1(WH, t, raw);
+    const stale = verifyPaystackV1(raw, `t=${t},v1=whk_k1:${sig}`, WH, opts) as any;
+    expect(stale.reason).toBe('stale'); expect(stale.detail.keyIds).toEqual(['whk_k1']); expect(stale.detail.skewSeconds).toBeGreaterThanOrEqual(999);
+    const bad = verifyPaystackV1(raw, `t=${now()},v1=whk_k2:${'d'.repeat(128)}`, WH, opts) as any;
+    expect(bad.reason).toBe('mismatch'); expect(JSON.stringify(bad)).not.toMatch(/[0-9a-f]{64}/);
+  });
+
+  it('header precedence: when Paystack-Signature is present it decides, and a valid old header can never rescue an invalid new one', async () => {
+    fake.reset(); const { a, qid } = await prepare(); const ref = (await pay(a, qid)).json.reference; fake.complete(ref);
+    const body = Buffer.from(JSON.stringify(successEvt(ref, fake.tx.get(ref)!.amount))); const legacy = crypto.createHmac('sha512', SK).update(body).digest('hex');
+    const post = (h: Record<string, string>) => fetch(base + '/api/payments/webhook', { method: 'POST', headers: { 'content-type': 'application/json', ...h }, body: body as any });
+    process.env.PAYSTACK_ACCEPT_LEGACY_SIGNATURE = 'true';
+    try {
+      const forged = `t=${now()},v1=whk_x:${'e'.repeat(128)}`;
+      expect((await post({ 'paystack-signature': forged, 'x-paystack-signature': legacy })).status).toBe(401); // no downgrade
+      expect((await db.query('select 1 from webhook_events where reference = $1', [ref])).length).toBe(0);
+      expect((await post({ 'paystack-signature': mkHeader(body), 'x-paystack-signature': legacy })).status).toBe(200);
+      expect((await db.one('select signature_scheme from webhook_events where reference = $1', [ref])).signature_scheme).toBe('v1'); // both sent: the new one is used
+    } finally { delete process.env.PAYSTACK_ACCEPT_LEGACY_SIGNATURE; }
+  });
+  it('the old header alone is used only when the new header is absent and the fallback is switched on', async () => {
+    fake.reset(); const { a, qid } = await prepare(); const ref = (await pay(a, qid)).json.reference; fake.complete(ref);
+    const body = Buffer.from(JSON.stringify(successEvt(ref, fake.tx.get(ref)!.amount)));
+    const post = (sig: string) => fetch(base + '/api/payments/webhook', { method: 'POST', headers: { 'content-type': 'application/json', 'x-paystack-signature': sig }, body: body as any });
+    const good = crypto.createHmac('sha512', SK).update(body).digest('hex');
+    expect((await post(good)).status).toBe(401); // off by default
+    process.env.PAYSTACK_ACCEPT_LEGACY_SIGNATURE = 'true';
+    try {
+      expect((await post(crypto.createHmac('sha512', WH).update(body).digest('hex'))).status).toBe(401); // wrong key
+      expect((await post(good.replace(/.$/, good.endsWith('0') ? '1' : '0'))).status).toBe(401); // tampered
+      expect((await post(good)).status).toBe(200);
+      expect((await db.one('select signature_scheme from webhook_events where reference = $1', [ref])).signature_scheme).toBe('legacy');
+    } finally { delete process.env.PAYSTACK_ACCEPT_LEGACY_SIGNATURE; }
+  });
+
+  it('diagnostics explain rejections without exposing any secret or signature', async () => {
+    const body = Buffer.from(JSON.stringify({ event: 'charge.success', data: { id: 424242, reference: 'DIAG-1' } }));
+    const t = now() - 900; const staleSig = computeV1(WH, t, body); const forged = 'f'.repeat(128);
+    await fetch(base + '/api/payments/webhook', { method: 'POST', headers: { 'paystack-signature': `t=${t},v1=whk_diag_stale:${staleSig}` }, body: body as any });
+    await fetch(base + '/api/payments/webhook', { method: 'POST', headers: { 'paystack-signature': `t=${now()},v1=whk_diag_bad:${forged},v1=junk` }, body: body as any });
+    const d = (await ADMIN('GET', '/api/admin/payments/diagnostics')).json;
+    expect(d).toMatchObject({ key_type: 'test', webhook_secret_configured: true, webhook_secret_format: 'whsec', previous_webhook_secret_configured: false, legacy_signature_accepted: false });
+    expect(d.rejected_deliveries_scope).toMatchObject({ process_id: process.pid, persisted: false });
+    const [mismatch, stale] = d.recent_rejected_deliveries;
+    expect(mismatch).toMatchObject({ reason: 'mismatch', headers: ['paystack-signature'], key_ids: ['whk_diag_bad'], skipped_entries: 1 });
+    expect(stale).toMatchObject({ reason: 'stale', key_ids: ['whk_diag_stale'] }); expect(stale.skew_seconds).toBeGreaterThanOrEqual(899);
+    const text = JSON.stringify(d);
+    for (const secret of [WH, SK, staleSig, forged]) expect(text).not.toContain(secret);
+    expect(text).not.toMatch(/[0-9a-f]{128}/);
+  });
+});

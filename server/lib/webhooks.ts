@@ -2,19 +2,27 @@ import crypto from 'node:crypto';
 import { config } from '../config';
 import type { Db } from './db';
 import { audit, notifyAdmins } from './audit';
-import { verifyLegacyPaystackSignature, verifyPaystackV1, SigFailure } from './paystackSignature';
+import { verifyLegacyPaystackSignature, verifyPaystackV1, SigDetail, SigFailure } from './paystackSignature';
 import { verifyTransaction } from './paystack';
 import { applyProviderStatus, settleMock, settleVerified } from './payments';
 import { isMembershipEvent, processMembershipCharge, processMembershipEvent } from './subscriptions';
 
 const MAX_ATTEMPTS = 8;
 
-/** In-memory ring of recent rejected deliveries (header NAMES and reason only — never values) for operator diagnostics. */
-export const rejectedDeliveries: { at: string; reason: string; headers: string[] }[] = [];
-function noteRejection(reason: string, headers: Record<string, unknown>) {
+/**
+ * In-memory ring of recent rejected deliveries, for operator diagnostics. It holds header NAMES, the reason, and non-secret facts (the key IDs
+ * the sender named, clock difference, unreadable entries), never a header value, signature or secret. It is per process and is lost on restart.
+ */
+export type RejectedDelivery = { at: string; reason: string; headers: string[]; key_ids?: string[]; skew_seconds?: number; skipped_entries?: number };
+export const rejectedDeliveries: RejectedDelivery[] = [];
+function noteRejection(reason: string, headers: Record<string, unknown>, detail?: SigDetail) {
   const names = Object.keys(headers).filter((h) => /signature/i.test(h));
-  rejectedDeliveries.unshift({ at: new Date().toISOString(), reason, headers: names }); rejectedDeliveries.length = Math.min(rejectedDeliveries.length, 20);
-  console.warn(`[webhook] rejected delivery: ${reason}${names.length ? ` (signature headers present: ${names.join(', ')})` : ' (no signature header)'}`);
+  const entry: RejectedDelivery = { at: new Date().toISOString(), reason, headers: names };
+  if (detail?.keyIds?.length) entry.key_ids = detail.keyIds.map((k) => k.slice(0, 64));
+  if (typeof detail?.skewSeconds === 'number') entry.skew_seconds = detail.skewSeconds;
+  if (detail?.skippedEntries) entry.skipped_entries = detail.skippedEntries;
+  rejectedDeliveries.unshift(entry); rejectedDeliveries.length = Math.min(rejectedDeliveries.length, 20);
+  console.warn(`[webhook] rejected delivery: ${reason}${names.length ? ` (signature headers present: ${names.join(', ')})` : ' (no signature header)'}${entry.skew_seconds != null ? ` (clock difference ${entry.skew_seconds}s)` : ''}`);
 }
 
 export type Accepted = { status: number; body: Record<string, unknown>; eventId?: string };
@@ -36,7 +44,7 @@ export async function acceptWebhook(db: Db, raw: Buffer, headers: Record<string,
     const r = verifyPaystackV1(raw, v1, webhookSecrets, {
       toleranceSeconds: config.webhookToleranceSeconds,
     });
-    if (!r.ok) { noteRejection((r as { reason: SigFailure }).reason, headers); return { status: 401, body: { error: 'Invalid signature' } }; }
+    if (!r.ok) { const f = r as { reason: SigFailure; detail?: SigDetail }; noteRejection(f.reason, headers, f.detail); return { status: 401, body: { error: 'Invalid signature' } }; }
     scheme = 'v1';
   } else if (typeof legacy === 'string' && legacy) {
     if (!config.acceptLegacySignature) { noteRejection('legacy_signature_only_and_disabled', headers); return { status: 401, body: { error: 'Invalid signature' } }; }

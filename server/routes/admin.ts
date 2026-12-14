@@ -264,10 +264,16 @@ export function adminRoutes(db: Db) {
     const k = config.paystackSecret;
     res.json({
       mode: config.paymentMode, key_type: !k ? 'none' : k.startsWith('sk_test_') ? 'test' : k.startsWith('sk_live_') ? 'LIVE' : 'invalid',
-      webhook_secret_configured: !!config.paystackWebhookSecret, legacy_signature_accepted: config.acceptLegacySignature, tolerance_seconds: config.webhookToleranceSeconds,
+      webhook_secret_configured: !!config.paystackWebhookSecret,
+      // Shape only, never the value: Paystack signing secrets start with whsec_ (an API key here would never match).
+      webhook_secret_format: !config.paystackWebhookSecret ? 'none' : config.paystackWebhookSecret.startsWith('whsec_') ? 'whsec' : 'unexpected',
+      previous_webhook_secret_configured: !!config.paystackPreviousWebhookSecret,
+      legacy_signature_accepted: config.acceptLegacySignature, tolerance_seconds: config.webhookToleranceSeconds,
       deposit_override_enabled: config.allowDepositOverride,
       recent_events: await db.query('select id, event, reference, signature_scheme, outcome, attempts, received_at, processed_at, last_error from webhook_events order by received_at desc limit 25'),
       recent_rejected_deliveries: rejectedDeliveries,
+      // The rejected list lives in this process's memory: it is empty after a restart, and with several app processes each keeps its own.
+      rejected_deliveries_scope: { process_id: process.pid, process_started_at: new Date(Date.now() - process.uptime() * 1000).toISOString(), persisted: false },
     });
   });
 

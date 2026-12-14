@@ -40,6 +40,19 @@ Use only Paystack's official *test payment* cards/banks (see the Test Payments p
 - [ ] Use a failing test card → payment shows *failed*, no project.
 - [ ] Only after `v1` deliveries are confirmed: leave legacy disabled (it already is). Never enable legacy "just in case".
 
+### Which header is checked
+Paystack signs each webhook twice while your account still has an API secret key: `Paystack-Signature` (keyed with the `whsec_` signing
+secret, with a timestamp) and the older `X-Paystack-Signature` (keyed with the API secret key). Creston uses `Paystack-Signature` whenever it
+is present; a valid old header can never rescue an invalid new one. The old header is used only when the new one is absent **and**
+`PAYSTACK_ACCEPT_LEGACY_SIGNATURE=true`. If deliveries are rejected with `legacy_signature_only_and_disabled`, generate a signing secret in the
+dashboard instead of turning that on. Any key ID Paystack names in `v1=key_id:signature` is accepted, and an unreadable `v1` entry is skipped
+as long as a readable one remains; the signature must still match.
+
+**Diagnostics** (`/api/admin/payments/diagnostics`, admin only): `key_type` (test or LIVE), `webhook_secret_format` (`whsec`, `unexpected`
+or `none`; never the value), `previous_webhook_secret_configured`, and for each rejected delivery the reason, the signature header names,
+the key IDs it named, the clock difference for `stale`, and how many entries were unreadable. Rejections are kept in the app process's memory
+(`rejected_deliveries_scope`): a restart empties the list, and each app process keeps its own.
+
 ### Known limitation to confirm
 Paystack's docs site could not be fetched automatically while this was built. The `Paystack-Signature: t=…,v1=…` scheme
 (HMAC-SHA512 over `timestamp.rawBody`, keyed with the `whsec_` secret, ±300 s) was implemented from the documentation excerpts available,
