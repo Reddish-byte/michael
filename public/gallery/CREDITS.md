@@ -1,25 +1,19 @@
 # Gallery photo credits
 
-**Status: placeholders.** The images in this folder named `placeholder-*.webp` are temporary.
-No real photos have been downloaded yet (fetching stock photos was not permitted from the build environment), so each panel shows a labelled
-placeholder. Replace all six before launch: they are visibly marked "PLACEHOLDER" on the live page.
+All six panels use photos from **Unsplash**, resized to 900 × 1200 WebP (under 200 KB each).
 
-## How to replace a placeholder
-1. Search **Unsplash** (https://unsplash.com) or **Pexels** (https://www.pexels.com) with the terms below.
-   Prefer people and settings that look Nigerian or African where good photos exist.
-   On Unsplash, avoid photos marked **Unsplash+** (they are not under the free licence).
-2. Resize to about **900 × 1200** (portrait) and export to **WebP under 200 KB**, for example:
-   `convert photo.jpg -resize 900x1200^ -gravity center -extent 900x1200 -quality 78 business-websites.webp`
-3. Save it here (`public/gallery/`), then in `src/config/gallery.ts` update that panel's `image`, `alt` and `credit`.
-4. Record the credit in the table below, then delete the placeholder file.
+| Panel | File | Photographer | Source URL |
+|---|---|---|---|
+| Business websites | `business-websites.webp` | Christina @ wocintechchat.com | https://unsplash.com/photos/woman-in-black-coat-using-macbook-8jwCWlsBys8 |
+| E-commerce | `e-commerce.webp` | WyteShot | https://unsplash.com/photos/colorful-textiles-with-intricate-patterns-hanging-on-display-Q43GOm-D06k |
+| Booking systems | `booking-systems.webp` | Patrick Marah | https://unsplash.com/photos/a-woman-smiling-while-getting-her-hair-cut-tS4DRCx3Sfw |
+| Mobile-first | `mobile-first.webp` | Christina @ wocintechchat.com | https://unsplash.com/photos/woman-using-smartphone-NMmQQE-N-_Y |
+| 3D experiences | `3d-experiences.webp` | Pawel Czerwinski | https://unsplash.com/photos/a-black-and-green-background-with-wavy-lines-V558Lx_ji6I |
+| Brand refresh | `brand-refresh.webp` | Kaleidico | https://unsplash.com/photos/two-people-drawing-on-whiteboard-26MJGnCM0Wc |
 
-| Panel | Placeholder file | Search terms | Photographer | Source URL |
-|---|---|---|---|---|
-| Business websites | `placeholder-business-websites.webp` | "designer desk laptop website", "african designer laptop" | — | — |
-| E-commerce | `placeholder-e-commerce.webp` | "small business owner laptop", "nigerian shop owner laptop", "african boutique owner" | — | — |
-| 3D experiences | `placeholder-3d-experiences.webp` | "abstract dark 3d render", "dark abstract tech" | — | — |
-| Mobile-first | `placeholder-mobile-first.webp` | "phone showing website", "african woman smartphone" | — | — |
-| Booking systems | `placeholder-booking-systems.webp` | "salon owner laptop", "african cafe owner laptop", "barber shop laptop" | — | — |
-| Brand refresh | `placeholder-brand-refresh.webp` | "team whiteboard planning website", "african team whiteboard", "code editor monitor night" | — | — |
+The Unsplash licence allows free commercial use; credit is not required but is kept here as good practice.
+The same credits are in `src/config/gallery.ts`.
 
-Both Unsplash and Pexels licences allow free commercial use; credit is not required but is kept here as good practice.
+## Replacing a photo
+Resize to **900 × 1200** (portrait), export to **WebP under 200 KB**, save it here under the same file name, and update that panel's
+`alt` text and `credit` in `src/config/gallery.ts` and the table above. On Unsplash, avoid photos marked **Unsplash+** (they are not under the free licence).

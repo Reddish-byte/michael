@@ -1,15 +1,14 @@
 /**
  * "Built for business" gallery panels. Images live in public/gallery/ (stored locally, never hot-linked).
- * The current images are PLACEHOLDERS: see public/gallery/CREDITS.md for the search terms and how to replace them.
- * When replacing, update `image`, write real `alt` text describing the photo, and fill in `credit`.
+ * Each photo is 900 × 1200 WebP. Photo credits are also listed in public/gallery/CREDITS.md.
  */
 export type GalleryPanel = { label: string; image: string; alt: string; link: string; credit?: { name: string; url: string } };
 
 export const GALLERY: GalleryPanel[] = [
-  { label: 'Business websites', image: '/gallery/placeholder-business-websites.webp', alt: 'Placeholder for a business website photo', link: '/start' },
-  { label: 'E-commerce', image: '/gallery/placeholder-e-commerce.webp', alt: 'Placeholder for an online shop photo', link: '/start' },
-  { label: 'Booking systems', image: '/gallery/placeholder-booking-systems.webp', alt: 'Placeholder for a booking system photo', link: '/start' },
-  { label: 'Mobile-first', image: '/gallery/placeholder-mobile-first.webp', alt: 'Placeholder for a mobile website photo', link: '/start' },
-  { label: '3D experiences', image: '/gallery/placeholder-3d-experiences.webp', alt: 'Placeholder for a 3D experience photo', link: '/start' },
-  { label: 'Brand refresh', image: '/gallery/placeholder-brand-refresh.webp', alt: 'Placeholder for a brand refresh photo', link: '/start' },
+  { label: 'Business websites', image: '/gallery/business-websites.webp', alt: 'A woman works on a laptop while seated on a sofa.', link: '/start', credit: { name: 'Christina @ wocintechchat.com', url: 'https://unsplash.com/photos/woman-in-black-coat-using-macbook-8jwCWlsBys8' } },
+  { label: 'E-commerce', image: '/gallery/e-commerce.webp', alt: 'Colorful patterned fabrics hang on display in a shop.', link: '/start', credit: { name: 'WyteShot', url: 'https://unsplash.com/photos/colorful-textiles-with-intricate-patterns-hanging-on-display-Q43GOm-D06k' } },
+  { label: 'Booking systems', image: '/gallery/booking-systems.webp', alt: 'A client smiles as a stylist braids her hair.', link: '/start', credit: { name: 'Patrick Marah', url: 'https://unsplash.com/photos/a-woman-smiling-while-getting-her-hair-cut-tS4DRCx3Sfw' } },
+  { label: 'Mobile-first', image: '/gallery/mobile-first.webp', alt: 'A woman smiles while checking her smartphone.', link: '/start', credit: { name: 'Christina @ wocintechchat.com', url: 'https://unsplash.com/photos/woman-using-smartphone-NMmQQE-N-_Y' } },
+  { label: '3D experiences', image: '/gallery/3d-experiences.webp', alt: 'Dark teal abstract curves form a smooth 3D-like shape.', link: '/start', credit: { name: 'Pawel Czerwinski', url: 'https://unsplash.com/photos/a-black-and-green-background-with-wavy-lines-V558Lx_ji6I' } },
+  { label: 'Brand refresh', image: '/gallery/brand-refresh.webp', alt: 'A hand sketches a website layout on a whiteboard.', link: '/start', credit: { name: 'Kaleidico', url: 'https://unsplash.com/photos/two-people-drawing-on-whiteboard-26MJGnCM0Wc' } },
 ];
