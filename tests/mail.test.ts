@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -15,7 +15,7 @@ process.env.MAIL_FROM = 'Creston <hello@creston-studio.com>';
 process.env.AUTH_RATE_LIMIT_MULTIPLIER = '100';
 delete process.env.RESEND_API_KEY; delete process.env.DEV_REVEAL; // these tests use DATABASE_URL when set (real PostgreSQL), otherwise embedded PGlite
 
-type Mode = 'ok' | '500' | '429' | '422' | '401' | 'hang' | '409c' | '409i' | '409x';
+type Mode = 'ok' | '500' | '429' | '422' | '401' | 'hang' | '409c' | '409i' | '409x' | 'badkey' | 'unverified' | 'testonly';
 const resend = { server: null as http.Server | null, port: 0, mode: 'ok' as Mode, requests: [] as { headers: http.IncomingHttpHeaders; body: any }[], sockets: new Set<any>(),
   reset() { this.mode = 'ok'; this.requests = []; } };
 function startResend(): Promise<void> {
@@ -34,6 +34,10 @@ function startResend(): Promise<void> {
         if (resend.mode === '409c') return j(409, { name: 'concurrent_idempotent_requests', message: 'still running' });
         if (resend.mode === '409i') return j(409, { name: 'invalid_idempotent_request', message: 'payload changed' });
         if (resend.mode === '409x') return j(409, { message: 'some other conflict' });
+        // Exact shapes returned by api.resend.com (the first was observed live with a deliberately invalid key)
+        if (resend.mode === 'badkey') return j(401, { statusCode: 401, name: 'validation_error', message: 'API key is invalid' });
+        if (resend.mode === 'unverified') return j(403, { statusCode: 403, name: 'validation_error', message: 'The creston-studio.com domain is not verified. Please, add and verify your domain on https://resend.com/domains' });
+        if (resend.mode === 'testonly') return j(403, { statusCode: 403, name: 'validation_error', message: 'You can only send testing emails to your own email address (owner@example.com). To send emails to other recipients, please verify a domain at resend.com/domains, and change the `from` address to an email using this domain.' });
         j(200, { id: 'em_' + resend.requests.length });
       });
     });
@@ -314,5 +318,48 @@ describe('manual retries start a new round with a new idempotency key', () => {
     await db.query(`delete from outbox where kind <> 'auth'`); // (other tests' queued mail would legitimately be sent; isolate the sign-in rows)
     const before = resend.requests.length; await mail.processOutbox(db); expect(resend.requests.length).toBe(before); // the failed sign-in row is not picked up by the worker
     expect((await db.one(`select status from outbox where to_email = 'k2@test.dev'`)).status).toBe('failed');
+  });
+});
+
+describe('a failed sign-in email explains itself in the server log (never the code, the link or the key)', () => {
+  const attempt = async (mode: Mode, email: string) => {
+    resend.reset(); resend.mode = mode;
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const r = await agent()('POST', '/api/auth/request', { email });
+    const logged = spy.mock.calls.map((c) => c.map(String).join(' ')).join('\n'); spy.mockRestore(); resend.mode = 'ok';
+    const sent = resend.requests.at(-1)?.body?.text ?? '';
+    return { r, logged, code: /\b(\d{6})\b/.exec(sent)?.[1], link: /token=([A-Za-z0-9_-]+)/.exec(sent)?.[1] };
+  };
+  const neverLeaks = (x: { logged: string; code?: string; link?: string }) => {
+    expect(x.code).toMatch(/^\d{6}$/); expect(x.link).toBeTruthy();
+    expect(x.logged).not.toContain(x.code!); expect(x.logged).not.toContain(x.link!); expect(x.logged).not.toContain(KEY); expect(x.logged).not.toContain('Your sign-in code is');
+  };
+  it('an invalid API key: the user gets the generic 503; the log names Resend\'s reason and what to fix', async () => {
+    const x = await attempt('badkey', 'reader@test.dev');
+    expect(x.r.status).toBe(503); expect(x.r.json.error).toMatch(/could not send your sign-in email/);
+    expect(x.logged).toMatch(/\[mail\] sign-in email to r\*\*\*@test\.dev was NOT sent \(from domain creston-studio\.com\): provider HTTP 401 validation_error — Resend says: "API key is invalid"\. Resend rejected RESEND_API_KEY/);
+    neverLeaks(x);
+    // the stored outbox note is unchanged (metadata only, no body)
+    expect((await rows(`kind = 'auth' and to_email = $1`, ['reader@test.dev'])).at(-1)).toMatchObject({ status: 'failed', delivered: false, body: '', last_error: 'provider HTTP 401 validation_error' });
+  });
+  it('an unverified sending domain', async () => {
+    const x = await attempt('unverified', 'writer@test.dev');
+    expect(x.r.status).toBe(503); expect(x.logged).toMatch(/domain is not verified.*The MAIL_FROM domain is not verified in Resend/s); neverLeaks(x);
+  });
+  it("Resend's test mode (only the account owner's own address can receive)", async () => {
+    const x = await attempt('testonly', 'someone@test.dev');
+    expect(x.logged).toMatch(/You can only send testing emails.*Resend only delivers to your own Resend account address/s); neverLeaks(x);
+  });
+  it('Resend unreachable', async () => {
+    const url = process.env.RESEND_API_URL; process.env.RESEND_API_URL = 'http://127.0.0.1:9/emails';
+    try { const x = await attempt('ok', 'offline@test.dev'); expect(x.r.status).toBe(503); expect(x.logged).toMatch(/could not reach the provider\. The server could not reach api\.resend\.com/); expect(x.logged).not.toContain(KEY); }
+    finally { process.env.RESEND_API_URL = url; }
+  });
+  it('a successful send logs nothing and still answers 200', async () => {
+    const x = await attempt('ok', 'fine@test.dev'); expect(x.r.status).toBe(200); expect(x.logged).toBe('');
+  });
+  it('the provider text is sanitised before logging', () => {
+    expect(mail.safeProviderDetail('bad key re_AbC123xyz_9 for code 123456\n\tend')).toBe('bad key re_… for code •••••• end');
+    expect(mail.safeProviderDetail(undefined)).toBe('');
   });
 });

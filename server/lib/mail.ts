@@ -47,7 +47,30 @@ export async function enqueueMail(q: Q, m: MailInput): Promise<'queued' | 'dupli
   }
 }
 
-type Delivery = { ok: true; id: string | null } | { ok: false; retryable: boolean; ambiguous: boolean; note: string };
+/** `note` is what is stored (outbox.last_error); `detail` is Resend's own explanation, sanitised, for the server log only. */
+type Delivery = { ok: true; id: string | null } | { ok: false; retryable: boolean; ambiguous: boolean; note: string; status?: number; name?: string | null; detail?: string };
+
+/** Resend's human-readable error text, made safe to log: key-shaped strings, 6-digit numbers and control characters removed, length capped. */
+export function safeProviderDetail(v: unknown): string {
+  if (typeof v !== 'string') return '';
+  return v.replace(/re_[A-Za-z0-9_]{4,}/g, 're_…').replace(/\b\d{6}\b/g, '••••••').replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 240);
+}
+const maskEmail = (e: string) => { const [u, d] = e.split('@'); return d ? `${(u ?? '').slice(0, 1)}***@${d}` : '***'; };
+const senderDomain = () => (/@([^>\s]+)>?\s*$/.exec(config.mailFrom)?.[1] ?? 'unknown').toLowerCase();
+
+/** What to check, for the failures people actually hit. Never includes any configured value. */
+export function deliveryHint(d: { status?: number; name?: string | null; detail?: string; note: string }): string {
+  const m = (d.detail ?? '').toLowerCase();
+  if (d.note === 'provider timed out' || d.note === 'could not reach the provider') return 'The server could not reach api.resend.com: check the internet connection, firewall, VPN or proxy on this machine.';
+  if (d.name === 'missing_api_key' || /api key is invalid|invalid api key/.test(m)) return 'Resend rejected RESEND_API_KEY: copy it again from Resend → API Keys (it starts with re_), with no quotes or spaces around it, then restart.';
+  if (d.name === 'restricted_api_key' || /restricted|permission|not allowed to send/.test(m)) return 'This API key is not allowed to send from MAIL_FROM: give it "Sending access" for that domain (or full access) in Resend → API Keys.';
+  if (/testing emails|own email address/.test(m)) return 'Resend only delivers to your own Resend account address until you send from a verified domain: verify your domain in Resend → Domains and use it in MAIL_FROM, or sign in with the Resend account\'s own address.';
+  if (/not verified|verify a domain|domain is not/.test(m)) return 'The MAIL_FROM domain is not verified in Resend: finish its DNS records in Resend → Domains (status must be "Verified"), or use a domain that is.';
+  if (d.status === 422 || /\bfrom\b/.test(m)) return 'Resend rejected the message format: MAIL_FROM must look like Creston Studio <hello@your-verified-domain> (straight quotes only, if any).';
+  if (d.status === 429) return 'Resend rate limit or daily quota reached: wait a moment, or check usage in the Resend dashboard.';
+  if (d.status && d.status >= 500) return 'Resend had a temporary problem: try again shortly.';
+  return 'Check RESEND_API_KEY and MAIL_FROM against the Resend dashboard.';
+}
 
 /**
  * One call to Resend. Never throws; never returns the provider's response text or any credential.
@@ -71,9 +94,10 @@ async function deliver(row: { to_email: string; subject: string; body: string },
     const j: any = await r.json().catch(() => null);
     const name: string | null = typeof j?.name === 'string' && /^[a-z_]{3,60}$/.test(j.name) ? j.name : null; // Resend's machine-readable error name only
     const note = `provider HTTP ${r.status}${name ? ` ${name}` : ''}`;
-    if (r.status === 409) return { ok: false, retryable: name === 'concurrent_idempotent_requests', ambiguous: name === 'concurrent_idempotent_requests', note };
+    const info = { status: r.status, name, detail: safeProviderDetail(j?.message) };
+    if (r.status === 409) return { ok: false, retryable: name === 'concurrent_idempotent_requests', ambiguous: name === 'concurrent_idempotent_requests', note, ...info };
     const transient = r.status === 408 || r.status === 429 || r.status >= 500;
-    return { ok: false, retryable: transient, ambiguous: r.status >= 500 || r.status === 408, note };
+    return { ok: false, retryable: transient, ambiguous: r.status >= 500 || r.status === 408, note, ...info };
   } catch (e: any) {
     return { ok: false, retryable: true, ambiguous: true, note: e?.name === 'TimeoutError' || e?.name === 'AbortError' ? 'provider timed out' : 'could not reach the provider' };
   }
@@ -86,6 +110,8 @@ export async function sendAuthEmail(db: Q, to: string, subject: string, body: st
   else {
     const d = await deliver({ to_email: to, subject, body }, `creston-auth-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
     ok = d.ok; if (d.ok) providerId = d.id; else note = d.note;
+    // The user only sees "could not send"; the reason goes to the server log. Never the code, the link, the body or the key.
+    if (!d.ok) console.error(`[mail] sign-in email to ${maskEmail(to)} was NOT sent (from domain ${senderDomain()}): ${d.note}${d.detail ? ` — Resend says: "${d.detail}"` : ''}. ${deliveryHint(d)}`);
   }
   try {
     await db.query(`insert into outbox (to_email, subject, body, kind, status, delivered, attempts, sent_at, last_error, provider_id) values ($1,$2,'','auth',$3,$4,1,$5,$6,$7)`,
