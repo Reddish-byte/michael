@@ -107,3 +107,51 @@ export function addMonths(d: Date, n: number): Date {
   const last = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
   return new Date(Date.UTC(y, m, Math.min(d.getUTCDate(), last), d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds()));
 }
+
+// ───────────────────────── billing dates (all UTC; no local-time arithmetic anywhere)
+
+/** How long a running subscription keeps its benefits after the paid period ends while a renewal is late or has failed. */
+export const MEMBERSHIP_GRACE_HOURS = 72;
+export const MEMBERSHIP_GRACE_MS = MEMBERSHIP_GRACE_HOURS * 3_600_000;
+const MIN_PERIOD_MS = 7 * 86_400_000;
+
+/**
+ * The first billing date after `after` counted from the billing anchor (anchor + k months, clamped to each month's last day),
+ * at least 7 days later. Counting from the anchor (not from the previous end) avoids month-end drift: an anchor of 31 Jan gives
+ * 28/29 Feb, 31 Mar, 30 Apr — not 28 Feb, 28 Mar, 28 Apr.
+ */
+export function nextBillingDate(anchor: Date, after: Date): Date {
+  for (let k = 1; k <= 1200; k++) {
+    const d = addMonths(anchor, k);
+    if (d.getTime() - after.getTime() > MIN_PERIOD_MS) return d;
+  }
+  return addMonths(after, 1);
+}
+
+/**
+ * The period a verified renewal pays for.
+ *  - Within the grace period (or early), the new period continues from paid_through, so there is no gap and no free time.
+ *  - After the grace period has expired, the member had no access, so the new period starts at the payment and the anchor moves.
+ */
+export function renewalPeriod(o: { paidThrough: Date | null; anchor: Date | null; now: Date }): { start: Date; end: Date; anchor: Date; continuous: boolean } {
+  const continuous = !!o.paidThrough && o.now.getTime() <= o.paidThrough.getTime() + MEMBERSHIP_GRACE_MS;
+  const start = continuous ? o.paidThrough! : o.now;
+  const anchor = continuous && o.anchor ? o.anchor : start;
+  return { start, end: nextBillingDate(anchor, start), anchor, continuous };
+}
+
+/**
+ * How Paystack's next_payment_date relates to our paid_through.
+ *  - 'align': within 72 hours of paid_through — Paystack's date is the billing authority, so paid_through follows it.
+ *  - 'not_advanced': it still points at the start of the current period (Paystack has not moved it on after a charge yet).
+ *  - 'mismatch': further apart than that — kept as is and flagged for an administrator (never extends access).
+ *  - 'same' / 'none': nothing to do.
+ */
+export function providerDateRelation(paidThrough: Date | null, periodStart: Date | null, providerNext: Date | null): 'none' | 'same' | 'align' | 'not_advanced' | 'mismatch' {
+  if (!providerNext || !paidThrough || Number.isNaN(providerNext.getTime())) return 'none';
+  const diff = Math.abs(providerNext.getTime() - paidThrough.getTime());
+  if (diff < 1000) return 'same';
+  if (diff <= MEMBERSHIP_GRACE_MS) return 'align';
+  if (periodStart && Math.abs(providerNext.getTime() - periodStart.getTime()) <= MEMBERSHIP_GRACE_MS) return 'not_advanced';
+  return 'mismatch';
+}

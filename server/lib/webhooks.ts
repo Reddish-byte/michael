@@ -5,7 +5,7 @@ import { audit, notifyAdmins } from './audit';
 import { verifyLegacyPaystackSignature, verifyPaystackV1, SigDetail, SigFailure } from './paystackSignature';
 import { verifyTransaction } from './paystack';
 import { applyProviderStatus, settleMock, settleVerified } from './payments';
-import { isMembershipEvent, processMembershipCharge, processMembershipEvent } from './subscriptions';
+import { isMembershipEvent, isReversalEvent, processMembershipCharge, processMembershipEvent, processReversalEvent } from './subscriptions';
 
 const MAX_ATTEMPTS = 8;
 
@@ -55,9 +55,11 @@ export async function acceptWebhook(db: Db, raw: Buffer, headers: Record<string,
   let evt: any; try { evt = JSON.parse(raw.toString('utf8')); } catch { return { status: 400, body: { error: 'Invalid JSON' } }; }
   if (!evt || typeof evt.event !== 'string') return { status: 400, body: { error: 'Invalid event' } };
   const sha = crypto.createHash('sha256').update(raw).digest('hex');
-  // charge.* keep their original id (one per transaction). Subscription/invoice events can arrive several times for the same object with
-  // different content (e.g. invoice.update), so their id also includes the payload hash: only a byte-identical redelivery is a duplicate.
-  const eventId = evt.data?.id != null && !isMembershipEvent(evt.event) ? `${evt.event}:${evt.data.id}` : evt.data?.id != null ? `${evt.event}:${evt.data.id}:${sha.slice(0, 16)}` : `${evt.event}:${sha}`;
+  // charge.* keep their original id (one per transaction). Subscription/invoice and dispute events can arrive several times for the same
+  // object with different content (e.g. invoice.update, a second charge.dispute.resolve), so their id also includes the payload hash: only a
+  // byte-identical redelivery is a duplicate. Processing those is idempotent anyway (state is re-read from Paystack).
+  const perContent = isMembershipEvent(evt.event) || isReversalEvent(evt.event);
+  const eventId = evt.data?.id != null && !perContent ? `${evt.event}:${evt.data.id}` : evt.data?.id != null ? `${evt.event}:${evt.data.id}:${sha.slice(0, 16)}` : `${evt.event}:${sha}`;
   const reference = typeof evt.data?.reference === 'string' ? evt.data.reference : null;
   const row = await db.one<{ id: string }>(
     `insert into webhook_events (provider, provider_event_id, event, reference, payload, signature_scheme, raw_sha256) values ('paystack',$1,$2,$3,$4::jsonb,$5,$6)
@@ -73,20 +75,31 @@ export async function processWebhookEvent(db: Db, id: string): Promise<string> {
     `update webhook_events set processing_started_at = now(), attempts = attempts + 1 where id = $1 and processed_at is null
        and (processing_started_at is null or processing_started_at < now() - interval '2 minutes') returning *`, [id]);
   if (!ev) return 'skipped';
-  const finish = async (outcome: string) => { await db.query('update webhook_events set processed_at = now(), outcome = $2, last_error = null where id = $1', [id, outcome]); return outcome; };
+  // Every attempt is kept as history (outcome or error). Recording it can never break processing.
+  const note = async (outcome: string | null, error: string | null) => {
+    try { await db.query('insert into webhook_event_attempts (webhook_event_id, attempt, outcome, error) values ($1,$2,$3,$4)', [id, ev.attempts, outcome, error]); }
+    catch (e: any) { console.warn('[webhook] could not record the attempt:', e?.message ?? e); }
+  };
+  const finish = async (outcome: string) => { await db.query('update webhook_events set processed_at = now(), outcome = $2, last_error = null where id = $1', [id, outcome]); await note(outcome, null); return outcome; };
   const retry = async (why: string) => {
     if (ev.attempts >= MAX_ATTEMPTS) {
       await db.query(`update webhook_events set processed_at = now(), outcome = 'gave_up', last_error = $2 where id = $1`, [id, why]);
+      await note('gave_up', why);
       await notifyAdmins(db, 'payment', 'A payment webhook could not be processed', `Event ${ev.event} for ${ev.reference ?? 'unknown'} failed ${ev.attempts} times (${why}).`);
       return 'gave_up';
     }
     const delay = Math.min(3600, 15 * 2 ** ev.attempts);
     await db.query(`update webhook_events set processing_started_at = null, next_attempt_at = now() + ($2 || ' seconds')::interval, last_error = $3 where id = $1`, [id, String(delay), why]);
+    await note('retry', why);
+    // A refund or dispute that keeps failing is surfaced early (after the 3rd attempt), not only when retries are exhausted.
+    if (ev.attempts === 3 && isReversalEvent(ev.event)) await notifyAdmins(db, 'payment', 'A membership refund / dispute is waiting on Paystack', `Event ${ev.event} has failed ${ev.attempts} times (${why}). Creston keeps retrying; nothing has been changed for the member yet.`, '/admin/members');
     return 'retry';
   };
   try {
     // Memberships (subscription.* / invoice.*): state is re-read from Paystack; provider errors throw and are retried below.
     if (isMembershipEvent(ev.event)) return await finish(await processMembershipEvent(db, ev.event, ev.payload?.data));
+    // Refunds and chargebacks of membership payments (re-read from Paystack). Those of project deposits are ignored, as before.
+    if (isReversalEvent(ev.event)) { const o = await processReversalEvent(db, ev.event, ev.payload?.data); return await finish(o.startsWith('ignored_') ? 'ignored' : o); }
     if (!ev.event.startsWith('charge.') || !ev.reference) return await finish('ignored');
     const p = await db.one<any>('select * from payments where reference = $1', [ev.reference]);
     // Not a project payment: it may be a membership first payment or a monthly renewal (verified with Paystack first).

@@ -1,8 +1,8 @@
 import type { Q } from './db';
 import { HttpError } from './http';
-import { audit } from './audit';
+import { audit, notifyAdmins } from './audit';
 import type { AuthUser } from './security';
-import { addMonths, refilledBalance, tierById, type Tier, type TierId } from '../../shared/membership';
+import { addMonths, MEMBERSHIP_GRACE_HOURS, refilledBalance, tierById, type Tier, type TierId } from '../../shared/membership';
 
 /**
  * Change tokens. Every balance change happens inside a database transaction that first locks the member's row
@@ -15,12 +15,33 @@ export type MembershipRow = {
   free_management_until: Date | null; source: string; updated_at: Date;
 };
 
-type LedgerReason = 'monthly_refill' | 'admin_grant' | 'admin_revoke' | 'spend' | 'refund' | 'subscription_payment';
+type LedgerReason = 'monthly_refill' | 'admin_grant' | 'admin_revoke' | 'spend' | 'refund' | 'subscription_payment' | 'payment_reversal';
 const MAX_CATCH_UP_MONTHS = 36;
 
-async function writeLedger(q: Q, userId: string, delta: number, balanceAfter: number, reason: LedgerReason, extra: { revisionId?: string; actorId?: string | null; note?: string; membershipPaymentId?: string } = {}) {
-  await q.query('insert into change_token_ledger (user_id, delta, balance_after, reason, revision_id, actor_id, note, membership_payment_id) values ($1,$2,$3,$4,$5,$6,$7,$8)',
-    [userId, delta, balanceAfter, reason, extra.revisionId ?? null, extra.actorId ?? null, extra.note ?? null, extra.membershipPaymentId ?? null]);
+async function writeLedger(q: Q, userId: string, delta: number, balanceAfter: number, reason: LedgerReason, extra: { revisionId?: string; actorId?: string | null; note?: string; membershipPaymentId?: string; adjustmentId?: string } = {}) {
+  await q.query('insert into change_token_ledger (user_id, delta, balance_after, reason, revision_id, actor_id, note, membership_payment_id, membership_adjustment_id) values ($1,$2,$3,$4,$5,$6,$7,$8,$9)',
+    [userId, delta, balanceAfter, reason, extra.revisionId ?? null, extra.actorId ?? null, extra.note ?? null, extra.membershipPaymentId ?? null, extra.adjustmentId ?? null]);
+}
+
+/**
+ * The single benefits rule for subscription members (also used by the billing views):
+ *  - active / attention: until grace_until (at most 72 hours after paid_through; never stored beyond that);
+ *  - non_renewing / cancelled / completed: until paid_through (cancelling forfeits the grace period);
+ *  - never while a chargeback on one of the subscription's payments is open or unresolved.
+ */
+export const BENEFIT_END_SQL = `(case when s.status in ('active','attention') then coalesce(s.grace_until, s.paid_through + interval '${MEMBERSHIP_GRACE_HOURS} hours') else s.paid_through end)`;
+export const DISPUTE_OPEN_SQL = `exists (select 1 from membership_payment_adjustments a where a.subscription_id = s.id and a.kind = 'dispute' and a.status in ('open','unresolved'))`;
+
+/** The tier a subscription member is entitled to right now, or null. */
+export async function entitledSubscription(q: Q, userId: string, now = new Date()) {
+  return q.one<{ id: string; tier: TierId; status: string; paid_through: Date | null }>(`select s.id, s.tier, s.status, s.paid_through from membership_subscriptions s
+      where s.user_id = $1 and s.status in ('active','non_renewing','attention','cancelled','completed') and s.paid_through is not null
+        and ${BENEFIT_END_SQL} > $2 and not ${DISPUTE_OPEN_SQL} order by s.paid_through desc limit 1`, [userId, now]);
+}
+
+/** True while one of the member's membership payments is under an open (or unresolved) chargeback: paid benefits are suspended. */
+export async function hasOpenDispute(q: Q, userId: string) {
+  return !!(await q.one(`select 1 from membership_payment_adjustments where user_id = $1 and kind = 'dispute' and status in ('open','unresolved') limit 1`, [userId]));
 }
 
 /**
@@ -32,14 +53,25 @@ export async function lockMembership(q: Q, userId: string, now = new Date()): Pr
   let m = (await q.one<MembershipRow>('select * from memberships where user_id = $1 for update', [userId]))!;
   if (m.source === 'subscription') {
     // Paid by subscription: tokens come only from verified payments (grantSubscriptionPeriod), never from the calendar.
-    // When the last paid period has ended, the tier falls back to Dot. Tokens already credited are kept.
-    if (m.tier !== 'dot') {
-      const live = await q.one<{ id: string }>(`select id from membership_subscriptions where user_id = $1 and paid_through > $2 and status in ('active','non_renewing','attention','cancelled','completed') limit 1`, [userId, now]);
-      if (!live) {
-        m = (await q.one<MembershipRow>(`update memberships set tier = 'dot', updated_at = now() where user_id = $1 returning *`, [userId]))!;
-        await q.query(`update membership_subscriptions set status = 'expired', ended_at = coalesce(ended_at, now()), updated_at = now() where user_id = $1 and status in ('non_renewing','cancelled','completed') and (paid_through is null or paid_through <= $2)`, [userId, now]);
-        await audit(q, null, 'membership.lapsed', 'user', userId, {});
+    // The tier follows the benefits rule (BENEFIT_END_SQL): it falls back to Dot when the paid period and any grace period have
+    // ended, or while a chargeback is open, and comes back when a dispute is won. Tokens already credited are kept.
+    const ent = await entitledSubscription(q, userId, now);
+    if (!ent && m.tier !== 'dot') {
+      m = (await q.one<MembershipRow>(`update memberships set tier = 'dot', updated_at = now() where user_id = $1 returning *`, [userId]))!;
+      await q.query(`update membership_subscriptions set status = 'expired', ended_at = coalesce(ended_at, now()), updated_at = now() where user_id = $1 and status in ('non_renewing','cancelled','completed') and (paid_through is null or paid_through <= $2)`, [userId, now]);
+      const overdue = await q.one<any>(`select s.id, s.status, s.tier, (s.grace_until is not null and s.grace_until <= s.paid_through) as revoked from membership_subscriptions s
+          where s.user_id = $1 and s.status in ('active','attention') order by s.created_at desc limit 1`, [userId]);
+      const why = (await hasOpenDispute(q, userId)) ? 'dispute_open' : overdue?.revoked ? 'payment_revoked' : overdue ? 'grace_expired' : 'period_ended';
+      await audit(q, null, 'membership.lapsed', 'user', userId, { reason: why });
+      if (why === 'grace_expired') {
+        const u = await q.one<{ email: string; name: string | null }>('select email, name from users where id = $1', [userId]);
+        await notifyAdmins(q, 'payment', `Membership lapsed after the ${MEMBERSHIP_GRACE_HOURS}-hour grace period — ${u?.name ?? u?.email ?? userId}`,
+          overdue.status === 'attention' ? 'The renewal payment failed and no successful payment arrived within the grace period. The member is now on Dot.'
+            : 'Paystack has not charged the renewal within the grace period. The member is now on Dot; check the subscription in Paystack.', '/admin/members');
       }
+    } else if (ent && m.tier !== ent.tier) {
+      m = (await q.one<MembershipRow>(`update memberships set tier = $2, updated_at = now() where user_id = $1 returning *`, [userId, ent.tier]))!;
+      await audit(q, null, 'membership.restored', 'user', userId, { tier: ent.tier, subscription: ent.id });
     }
     return m;
   }
@@ -76,6 +108,9 @@ export async function membershipView(q: Q, m: MembershipRow) {
 /** Takes one token for a revision request. Inside db.tx(); throws 409 when the balance is zero. */
 export async function spendToken(q: Q, userId: string, revisionId: string) {
   await lockMembership(q, userId);
+  // Paused only when the dispute affects the subscription the member is relying on now: a dispute on an old subscription does not
+  // block tokens while another, undisputed subscription is currently entitled.
+  if (await hasOpenDispute(q, userId) && !(await entitledSubscription(q, userId))) throw new HttpError(409, 'Your membership benefits, including change tokens, are paused while a payment dispute is open. Send the request without a token and it will be handled through a change quotation as usual.');
   const r = await q.one<{ token_balance: number }>('update memberships set token_balance = token_balance - 1, updated_at = now() where user_id = $1 and token_balance >= 1 returning token_balance', [userId]);
   if (!r) throw new HttpError(409, 'You have no change tokens available. Send the request without a token and it will be handled through a change quotation as usual.');
   await writeLedger(q, userId, -1, r.token_balance, 'spend', { revisionId, actorId: userId });
@@ -148,4 +183,27 @@ export async function grantSubscriptionPeriod(q: Q, userId: string, tierId: Tier
     [userId, tierId, after, now, freeUntil]);
   if (m.tier !== tierId) await audit(q, null, 'membership.tier', 'user', userId, { from: m.tier, to: tierId, source: 'subscription' });
   return after;
+}
+
+/**
+ * Undoes the token credit of one membership payment after a full refund or a lost chargeback, with a compensating
+ * 'payment_reversal' ledger row linked to the refund / dispute record. Inside db.tx(), after lockMembership().
+ * Never takes the balance below zero: tokens from the period that were already spent are recorded as a shortfall for an
+ * administrator to review (the spending history is kept as it is). Returns what was reversed and the shortfall.
+ */
+export async function reverseTokensForPayment(q: Q, userId: string, membershipPaymentId: string, adjustmentId: string, note: string): Promise<{ credited: number; reversed: number; shortfall: number }> {
+  const credit = await q.one<{ n: number; last_id: string | null }>(`select coalesce(sum(delta),0)::int as n, max(id) as last_id from change_token_ledger where membership_payment_id = $1 and reason = 'subscription_payment'`, [membershipPaymentId]);
+  const credited = Math.max(0, Number(credit?.n ?? 0));
+  if (credited === 0 || !credit?.last_id) return { credited: 0, reversed: 0, shortfall: 0 };
+  // Only tokens of THIS paid period are reversed. Tokens are treated as spent oldest-first, so every token added after this
+  // payment's credit (later paid months, administrator grants, returned spends) is assumed to still be in the balance and is
+  // never taken: unused-from-this-period = balance − tokens added later, between 0 and what this payment credited.
+  const later = await q.one<{ n: number }>(`select coalesce(sum(delta),0)::int as n from change_token_ledger where user_id = $1 and id > $2 and delta > 0`, [userId, credit.last_id]);
+  const m = (await q.one<{ token_balance: number }>('select token_balance from memberships where user_id = $1', [userId]))!;
+  const reversed = Math.min(credited, Math.max(0, m.token_balance - Math.max(0, Number(later?.n ?? 0))));
+  if (reversed > 0) {
+    const r = (await q.one<{ token_balance: number }>('update memberships set token_balance = token_balance - $2, updated_at = now() where user_id = $1 and token_balance >= $2 returning token_balance', [userId, reversed]))!;
+    await writeLedger(q, userId, -reversed, r.token_balance, 'payment_reversal', { adjustmentId, note });
+  }
+  return { credited, reversed, shortfall: credited - reversed };
 }

@@ -18,6 +18,11 @@ const STATUS: Record<SubStatus, [string, string]> = {
   completed: ['Ended', ''],
   expired: ['Ended', ''],
 };
+/** The badge shown for the plan: a paused (disputed) membership or one whose renewal is being turned off never reads "Active · renews monthly". */
+const planBadge = (sub: NonNullable<MemberBilling['subscription']>): [string, string] =>
+  sub.suspended ? ['Paused · payment dispute', 'sp--bad']
+    : sub.renewal_stop === 'stopping' ? ['Renewal being turned off', 'sp--warn']
+    : STATUS[sub.status];
 const PAY_STATUS: Record<string, string> = { paid: 'Paid', failed: 'Failed', needs_review: 'Being checked by Creston' };
 
 /** Cancel confirmation: the member must state it on purpose. Nothing is sent until they press the second button. */
@@ -86,19 +91,24 @@ export function MembershipPage() {
     <main className="page page--narrow">
       <div className="pagehead"><p className="eyebrow">Membership</p><h1 className="plain">{x.tier_name}</h1></div>
 
-      {sub?.status === 'attention' && <div className="banner" role="alert"><b>Your last renewal didn’t go through.</b> Paystack doesn’t retry failed membership payments, so no tokens are added until it is paid. Update your card below, or start a new subscription. {sub.benefits_active && sub.paid_through ? `What you’ve already paid for stays active until ${fmtDate(sub.paid_through)}.` : ''}</div>}
+      {sub?.suspended && <div className="banner" role="alert"><b>Your membership benefits are paused.</b> A payment on this membership is under dispute with your bank. Your plan and change tokens are paused until the dispute is resolved. Projects and change quotations work as usual.</div>}
+      {sub?.status === 'attention' && <div className="banner" role="alert"><b>Your last renewal didn’t go through.</b> Paystack doesn’t retry failed membership payments, so no tokens are added until it is paid. Update your card below, or start a new subscription. {sub.in_grace && sub.grace_until ? `Your benefits continue during a short grace period until ${fmtDate(sub.grace_until)}.` : sub.benefits_active && sub.paid_through ? `What you’ve already paid for stays active until ${fmtDate(sub.paid_through)}.` : ''}</div>}
+      {sub?.status === 'active' && sub.in_grace && sub.grace_until && <div className="banner banner--info">Your renewal payment is being processed by Paystack. Your membership stays active meanwhile (until {fmtDate(sub.grace_until)} at the latest).</div>}
+      {sub?.renewal_stop === 'stopping' && <div className="banner banner--info"><b>Automatic renewal is being turned off.</b> After the refund or dispute on this membership, Creston has asked Paystack to stop future charges. We’ll email you as soon as Paystack confirms it.</div>}
+      {sub?.renewal_stop === 'stopped' && <div className="banner banner--info">Automatic renewal is off: Paystack has confirmed your card won’t be charged for this membership again.{sub.benefits_active && sub.paid_through ? ` Your benefits continue until ${fmtDate(sub.paid_through)}.` : ''}</div>}
+      {!!sub?.compensation_days && sub.compensation_days > 0 && sub.benefits_active && <div className="banner banner--info">Your paid time was extended by {sub.compensation_days} day{sub.compensation_days === 1 ? '' : 's'} to make up for when your benefits were paused during a dispute.</div>}
       {sub?.card_expiring && sub.status === 'active' && <div className="banner banner--info">The card on your membership expires before your next payment. Update it to avoid a failed renewal.</div>}
 
       <Card>
         <div className="row row--between"><h3>Your plan</h3><TierMark k={MARK_K[x.tier] ?? 0} activeK={MARK_K[x.tier] ?? 0} active={false} size={36} /></div>
         {sub && live ? (<>
-          <div className="row"><span className={`sp ${STATUS[sub.status][1]}`}>{STATUS[sub.status][0]}</span></div>
+          <div className="row"><span className={`sp ${planBadge(sub)[1]}`}>{planBadge(sub)[0]}</span></div>
           <dl className="kv">
             <dt>Plan</dt><dd>{sub.tier_name} · {formatNaira(sub.amount_kobo)} a month</dd>
             {sub.current_period_start && sub.paid_through && <><dt>Current period</dt><dd>{fmtDate(sub.current_period_start)} – {fmtDate(sub.paid_through)}</dd></>}
-            <dt>Next payment</dt><dd>{sub.next_payment_date ? fmtDate(sub.next_payment_date) : sub.status === 'non_renewing' ? 'None: renewal is cancelled' : '—'}</dd>
+            <dt>Next payment</dt><dd>{sub.renewal_stop ? 'None: automatic renewal is being turned off' : sub.next_payment_date ? fmtDate(sub.next_payment_date) : sub.status === 'non_renewing' ? 'None: renewal is cancelled' : '—'}</dd>
             {sub.card && <><dt>Card</dt><dd>{sub.card.brand ? `${sub.card.brand[0].toUpperCase()}${sub.card.brand.slice(1)} ` : ''}•••• {sub.card.last4}{sub.card.exp_month && sub.card.exp_year ? ` · expires ${sub.card.exp_month}/${String(sub.card.exp_year).slice(-2)}` : ''}</dd></>}
-            <dt>Change tokens</dt><dd><b>{x.token_balance}</b> available · {x.tokens_per_month} added with each paid month (up to {x.rollover_cap})</dd>
+            <dt>Change tokens</dt><dd><b>{x.token_balance}</b> available{x.tokens_per_month > 0 ? ` · ${x.tokens_per_month} added with each paid month (up to ${x.rollover_cap})` : sub.suspended ? ' · use is paused while the dispute is open' : !sub.benefits_active ? ' · no new tokens until a paid month is active' : ''}</dd>
           </dl>
           <div className="row">
             {sub.can_update_card && <GlassButton size="sm" variant={sub.status === 'attention' ? 'primary' : undefined} disabled={!!busy} onClick={updateCard}>{busy === 'card' ? 'Opening…' : 'Update card'}</GlassButton>}
@@ -122,7 +132,7 @@ export function MembershipPage() {
           <table className="tbl resp"><thead><tr><th>Date</th><th>For</th><th>Amount</th><th>Status</th></tr></thead><tbody>
             {b!.payments.map((pay) => <tr key={pay.reference}><td data-l="Date">{fmtDate(pay.paid_at ?? pay.created_at)}</td>
               <td data-l="For">{pay.tier === 'arc' ? 'Arc' : 'Crest'} · {pay.kind === 'initial' ? 'first month' : 'renewal'}{pay.period_start && pay.period_end ? <div className="tiny muted">{fmtDate(pay.period_start)} – {fmtDate(pay.period_end)}</div> : null}{pay.receipt_no && <div className="tiny muted mono">{pay.receipt_no}</div>}</td>
-              <td data-l="Amount">{formatNaira(pay.amount_kobo)}</td><td data-l="Status">{PAY_STATUS[pay.status] ?? pay.status}</td></tr>)}
+              <td data-l="Amount">{formatNaira(pay.amount_kobo)}</td><td data-l="Status"><div className="cellstack">{PAY_STATUS[pay.status] ?? pay.status}{pay.refund_in_progress && !((pay.refunded_kobo ?? 0) >= pay.amount_kobo) ? <div className="tiny muted">Refund requested · not yet processed</div> : null}{pay.refunded_kobo ? <div className="tiny muted">{pay.refunded_kobo >= pay.amount_kobo ? 'Refunded' : `${formatNaira(pay.refunded_kobo)} refunded`}</div> : null}{pay.dispute_status === 'open' || pay.dispute_status === 'unresolved' ? <div className="tiny muted">Under dispute</div> : pay.dispute_status === 'lost' ? <div className="tiny muted">Charged back</div> : pay.dispute_status === 'won' ? <div className="tiny muted">Dispute closed · payment stands</div> : null}</div></td></tr>)}
           </tbody></table>)}
       </Card>
       <p className="tiny muted">Using tokens: when you request a change in a project, you can choose to use one. <Link className="link" to="/app">Back to your portal</Link>.</p>

@@ -133,6 +133,36 @@ Add a cron job (cPanel → *Cron Jobs*) that calls the health check every 5 minu
 
 This reduces the problem; it cannot guarantee the host never stops the process.
 
+### The scheduled membership job (required when `MEMBERSHIP_BILLING=subscription`)
+
+Some membership work must happen even when nobody is using the site: a member whose renewal failed drops to Dot when the 72-hour
+grace period ends, a member under a chargeback is suspended, and turning off renewals at Paystack after a full refund or lost
+chargeback is retried until Paystack confirms it. The app runs this job every 15 minutes **while it is running**, and a cron job
+makes sure it also runs when the host has stopped the idle app. Existing code alone does not mean the job is active: check the
+Members page (below).
+
+1. Create a random secret of at least 32 characters (for example with a password manager). Never put it in Git, chat or documents.
+2. cPanel → *Setup Node.js App* → Creston → *Environment variables*: add `CRON_SECRET` with that value, save, and restart the app.
+   Without it, the cron URL answers 404 and only the in-app timer runs.
+3. cPanel → *File Manager*: in your home folder (**not** under `public_html`), create `.creston-cron-header` containing one line:
+   `Authorization: Bearer <the same secret>`, then set its permissions to **600**. (Cron jobs do not see the Node app's
+   environment variables, and keeping the secret in a file keeps it out of the cron command and the process list.)
+4. cPanel → *Cron Jobs*: add, hourly (pick a minute other than :00, e.g. 17):
+   ```
+   17 * * * * curl -fsS -o /dev/null --max-time 120 -X POST --data '' -H @/home/uqzgiwfi/.creston-cron-header https://creston.com.ng/api/ops/jobs/membership
+   ```
+   `-H @file` needs curl 7.55 or newer (check with `curl --version` in cPanel's Terminal, if available). Replace the path and
+   domain for a staging site, which needs its own secret. `--data ''` sends an empty body with `Content-Length: 0`; some
+   proxies refuse a POST without it.
+5. Check it: after the next hour, Admin → *Members* must no longer show "No call from the hosting cron job has been seen yet".
+   That page warns whenever the job has not run for 2 hours or its last run reported errors, and has a *Run now* button.
+
+The job takes a database lease, so the in-app timer, the cron call and *Run now* never run it twice at the same time; running it
+more often than needed is harmless; a run that loses its lease (for example, a stalled process) stops before its next step, so
+two runs never overlap. The endpoint accepts no cookies. Calls with the right secret are limited to 30 an hour in total; calls
+with a wrong or missing secret are limited separately (20 per address per 10 minutes, then 429), so they can never use up the
+allowance of the real cron call. Both limits are held in the app's memory and reset when it restarts.
+
 ## 7. After the first start (staging, Paystack test mode)
 
 1. `/api/health` answers `{"ok":true,"db":"pg"}`.
@@ -195,6 +225,23 @@ Off by default: without `MEMBERSHIP_BILLING=subscription` the site keeps the Arc
 - The server refuses to start if membership billing is on but a plan code is missing or malformed, the payment mode is not Paystack, a test key is used without the explicit staging flag, or a live key is used without `ALLOW_LIVE_PAYMENTS=true`. If a plan is wrong (not monthly, not NGN), checkout stays closed and Admin → Members says why.
 
 **Not verified yet:** no request has been made to the real Paystack API. The tests run against a local imitation of the documented endpoints, so the exact webhook bodies and the subscription lookup by customer and plan must be confirmed in Paystack test mode before going live.
+
+## 11. Membership billing: known limitations (read before going live)
+
+- **Paystack Test Mode has not been verified.** Every Paystack behaviour in the automated tests (refunds, disputes, subscription
+  lookups, disabling renewals) runs against a fake Paystack server written from Paystack's public docs. Before live payments,
+  run the checks in the staging procedure with a test key, including `scripts/paystack-reversal-probe.mjs`, and confirm:
+  the real `refund.*` and `charge.dispute.*` webhook contents; what `GET /refund?reference=` and `GET /dispute/:id` return;
+  that `GET /subscription/:code` includes the customer and plan; whether disabling a subscription cancels an invoice Paystack
+  has already raised; and how Paystack moves the next payment date after a late or recovered renewal.
+- **Refunds and disputes are applied only on a positive match.** A refund is applied only when Paystack lists it against the
+  payment's reference or transaction ID with nothing contradicting; a dispute only when Paystack's dispute record names the
+  payment. Anything else is left unresolved, retried, and shown to admins; nothing is guessed.
+- **Dispute outcomes are recorded by an admin.** Creston does not infer won or lost from Paystack's status words.
+- **A charge made before Paystack confirms a renewal stop** is honoured as a paid month (and can be refunded by an admin).
+- **Token reversals** take back only tokens from the refunded month that are still unused (tokens are treated as spent oldest
+  first); any shortfall is flagged for an admin, never taken from later months.
+- **The tier drops to Dot** when the hourly job or the next page load processes an expired grace period, not to the minute.
 
 ## Appendix: if you later move to a VPS
 

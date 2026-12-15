@@ -97,6 +97,8 @@ export const config = {
   get pendingReuseMinutes() { return num(process.env.PAYMENT_PENDING_REUSE_MINUTES, 30); },
   /** Only overridable outside production (lets tests point at a local fake of the Paystack API). */
   get paystackBaseUrl() { const o = process.env.PAYSTACK_BASE_URL; return o && !isStrictMode() ? o.replace(/\/$/, '') : 'https://api.paystack.co'; },
+  /** Shared secret for the scheduled-job URL (cPanel cron). Unset or shorter than 32 characters: the URL is disabled (404). */
+  get cronSecret() { const v = process.env.CRON_SECRET ?? ''; return v.length >= 32 ? v : ''; },
   /**
    * Membership billing. "waitlist" (default): Arc/Crest only collect waitlist sign-ups and nothing is charged.
    * "subscription": Arc/Crest are sold as monthly Paystack subscriptions using the plan codes below. Read at use time.

@@ -116,6 +116,21 @@ Without `MEMBERSHIP_BILLING=subscription`, tiers are set by an administrator in 
 
 Tested on PostgreSQL **13.23** (the Truehost version) as a non-superuser that only has `GRANT ALL` on its database, like a cPanel user, and on PostgreSQL 16: fresh installs, and an upgrade from 005 with existing members and token history (kept unchanged).
 
+`server/migrations/007_membership_grace_and_reversals.sql` (additive; no existing row is changed or removed) adds the renewal grace period and refund / chargeback records:
+- `membership_subscriptions`: gains `grace_until` (at most 72 hours after `paid_through`; NULL on older rows means exactly that) and `billing_anchor` (the billing day periods are counted from).
+- `membership_payments`: gains `refunded_kobo` (processed refunds), `benefits_revoked_at` and `benefits_revoked_reason`. A payment's status stays `paid`; the record is history.
+- `membership_payment_adjustments` (new): one row per Paystack refund or dispute of a membership payment, unique per (kind, Paystack id), with separate statuses for refunds (pending, processing, processed, failed) and disputes (open, won, lost, unresolved), tokens reversed, any token shortfall, and an administrator review flag.
+- `change_token_ledger`: gains `membership_adjustment_id` and the reason `payment_reversal`, at most one per refund / dispute record. The append-only trigger is unchanged.
+- `membership_subscriptions` also gains: `compensation_seconds` and `suspension_compensated_to` (paid time given back after a chargeback the member won, never counted twice), and the renewal-stop fields `renewal_stop_requested_at`, `renewal_stop_reason`, `renewal_stop_confirmed_at`, `renewal_stop_attempts`, `renewal_stop_last_error`, `renewal_stop_next_attempt_at`, `renewal_stop_blocked`, `renewal_stop_claimed_until` (a short claim so that a webhook, the job and an admin never stop the same subscription at once) (after a full refund or lost chargeback, renewals are turned off at Paystack; the subscription is only reported as stopped once Paystack confirms it).
+- `membership_payment_adjustments` also records when benefits were suspended and restored, the days given back, and who recorded a dispute's outcome (`outcome_source` = `admin`; Creston never infers won / lost from Paystack's `resolution` field).
+- `membership_payment_adjustments` also gains `reopened_count`: how often a dispute recorded as won was reopened by the bank (benefits are paused again each time; given-back time is never counted twice).
+- `webhook_event_attempts` (new): one row per processing attempt of a webhook event (outcome and error), so retries are never overwritten.
+- `job_leases` and `job_runs` (new): one run of the scheduled membership job at a time, and a record of every run (kept 90 days).
+
+Tested on PostgreSQL **13.23** as an upgrade from 006 with an existing member, payment and token credit: every existing row is byte-for-byte unchanged afterwards (compared column by column), and a second start applies nothing. The full subscription test file also passes against PostgreSQL 13.23.
+
+Paystack sends refund (`refund.*`) and dispute (`charge.dispute.*`) events to the same webhook URL; nothing extra needs to be configured in Paystack. The scheduled membership job does need a cPanel cron job — see `docs/TRUEHOST_DEPLOYMENT.md`, section 6. Refunds and disputes of project deposits are still ignored, as before.
+
 How paid memberships work, and the Paystack setup: `docs/TRUEHOST_DEPLOYMENT.md`, section 10.
 
 The membership section's currency selector uses `GET /api/rates`, which the server fetches from `open.er-api.com` at most every 12 hours (5-second timeout, cached, and the previous rates are kept if the source fails). If outbound HTTPS to that host is blocked, prices simply show in US dollars; nothing else is affected. The browser never contacts the rates source, so the Content Security Policy is unchanged.

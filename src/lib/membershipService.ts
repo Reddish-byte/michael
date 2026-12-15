@@ -51,12 +51,14 @@ export type MemberBilling = {
   subscription: null | {
     tier: 'arc' | 'crest'; tier_name: string; status: SubStatus; amount_kobo: number; currency: string;
     current_period_start: string | null; paid_through: string | null; next_payment_date: string | null; benefits_active: boolean;
+    in_grace?: boolean; grace_until?: string | null; suspended?: boolean; renewal_stop?: 'stopping' | 'stopped' | null; compensation_days?: number;
     card: { brand: string | null; last4: string; exp_month: string | null; exp_year: string | null } | null; card_expiring: boolean;
     last_failure_at: string | null; cancel_requested_at: string | null; ended_at: string | null;
     can_cancel: boolean; can_resume: boolean; can_update_card: boolean; can_restart: boolean;
   };
   pending_checkout: { tier: string; reference: string; started_at: string } | null;
-  payments: { kind: 'initial' | 'renewal'; tier: string; amount_kobo: number; currency: string; status: string; reference: string; receipt_no: string | null; period_start: string | null; period_end: string | null; paid_at: string | null; created_at: string }[];
+  payments: { kind: 'initial' | 'renewal'; tier: string; amount_kobo: number; currency: string; status: string; reference: string; receipt_no: string | null; period_start: string | null; period_end: string | null; paid_at: string | null; created_at: string;
+    refunded_kobo?: number; benefits_revoked_at?: string | null; dispute_status?: 'open' | 'won' | 'lost' | 'unresolved' | null; refund_in_progress?: boolean }[];
 };
 export const subscribe = (tier: 'arc' | 'crest', restart = false): Promise<{ reference: string; authorization_url: string }> =>
   api('/membership/subscribe', { body: { tier, ...(restart ? { restart: true } : {}) } });

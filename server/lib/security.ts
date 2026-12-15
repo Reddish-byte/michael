@@ -103,6 +103,7 @@ export function isAllowedOriginStrict(origin: string, appUrl = config.appUrl): b
 export function csrfGuard(req: Request, res: Response, next: NextFunction) {
   if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
   if (req.path === '/api/payments/webhook') return next(); // authenticated by signature, no cookies
+  if (req.path === '/api/ops/jobs/membership') return next(); // authenticated by a bearer secret (CRON_SECRET), never by cookies
   const deny = () => res.status(403).json({ error: 'Cross-origin request blocked' });
   const origin = req.headers.origin;
   if (config.isProd) {

@@ -162,3 +162,39 @@ export function txSubscriptionInfo(tx: ProviderTx): { plan_code: string | null; 
   return { plan_code: plan ?? planObj, customer_code: str(c?.customer_code), customer_email: str(c?.email), paid_at: str(d.paid_at) ?? str(d.paidAt),
     card: a ? { brand: str(a.brand) ?? str(a.card_type), last4: str(a.last4), exp_month: str(a.exp_month), exp_year: str(a.exp_year) } : null };
 }
+
+// ───────────────────────── refunds and disputes (read-only: Creston never creates refunds or answers disputes here)
+
+export type ProviderRefund = { id: string; transaction_id: string | null; transaction_reference: string | null; amount: number; currency: string; status: string };
+export type ProviderDispute = { id: string; status: string; resolution: string | null; refund_amount: number | null; currency: string | null; transaction_id: string | null; transaction_reference: string | null };
+
+const intOrNull = (v: unknown) => { const n = Number(v); return v !== null && v !== '' && Number.isFinite(n) ? Math.round(n) : null; };
+const idStr = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? String(v) : typeof v === 'string' && v ? v : null);
+
+/**
+ * Refunds Paystack holds for one transaction (List Refunds filtered by the transaction reference). The webhook payload of a
+ * refund event has no refund id and is never trusted on its own: this is what Creston acts on.
+ */
+export async function listRefunds(transactionReference: string): Promise<ProviderRefund[]> {
+  const d = await callJson('GET', `/refund?${new URLSearchParams({ reference: transactionReference, perPage: '50' })}`);
+  if (!Array.isArray(d)) throw new ProviderError('Unreadable refund list response');
+  const out: ProviderRefund[] = [];
+  for (const r of d) {
+    if (!r || typeof r !== 'object') continue;
+    const id = idStr(r.id); const amount = intOrNull(r.amount);
+    if (!id || amount === null) continue;
+    const t = r.transaction && typeof r.transaction === 'object' ? r.transaction : null;
+    out.push({ id, amount, currency: String(r.currency ?? ''), status: String(r.status ?? ''),
+      transaction_id: idStr(t ? t.id : r.transaction), transaction_reference: str(t?.reference) ?? str(r.transaction_reference) });
+  }
+  return out;
+}
+
+/** One dispute (chargeback), as Paystack currently holds it. */
+export async function fetchDispute(id: string): Promise<ProviderDispute> {
+  const d = await callJson('GET', `/dispute/${encodeURIComponent(id)}`);
+  if (!d || typeof d !== 'object' || idStr(d.id) === null) throw new ProviderError('Unreadable dispute response');
+  const t = d.transaction && typeof d.transaction === 'object' ? d.transaction : null;
+  return { id: idStr(d.id)!, status: String(d.status ?? ''), resolution: str(d.resolution), refund_amount: intOrNull(d.refund_amount), currency: str(d.currency) ?? str(t?.currency),
+    transaction_id: idStr(t ? t.id : d.transaction), transaction_reference: str(t?.reference) };
+}

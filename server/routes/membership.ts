@@ -6,8 +6,11 @@ import { HttpError, parse, uuidParam } from '../lib/http';
 import { rateLimit, requireAdmin, requireAuth } from '../lib/security';
 import { adjustTokens, lockMembership, membershipView, setTier } from '../lib/membership';
 import { getRates } from '../lib/rates';
+import { runMembershipJobs } from '../lib/membershipJobs';
+import { config } from '../config';
+import { timingSafeEqual, createHash } from 'node:crypto';
 import { TIER_IDS } from '../../shared/membership';
-import { adminBillingOverview, cancelSubscription, confirmInitialPayment, manageLink, memberBillingView, membershipPlans, resumeSubscription, startSubscription } from '../lib/subscriptions';
+import { adminBillingOverview, recheckAdjustment, recordDisputeOutcome, retryRenewalStop, reviewAdjustment, cancelSubscription, confirmInitialPayment, manageLink, memberBillingView, membershipPlans, resumeSubscription, startSubscription } from '../lib/subscriptions';
 
 /** Public + member endpoints: /api/rates and /api/membership/* */
 export function membershipRoutes(db: Db) {
@@ -82,6 +85,25 @@ export function membershipAdminRoutes(db: Db) {
   // Subscriptions, recorded membership payments, MRR, failed renewals, cancellations and token credits. No tokens or card data.
   r.get('/billing', async (_req, res) => { res.json(await adminBillingOverview(db)); });
 
+  // Refund / chargeback records: re-read one from Paystack, or record that a flagged one (e.g. a token shortfall) was reviewed.
+  // Neither grants or removes anything by itself; token corrections use the existing token adjustment below.
+  r.post('/adjustments/:id/recheck', async (req, res) => { res.json(await recheckAdjustment(db, uuidParam(req.params.id))); });
+  r.post('/adjustments/:id/review', async (req, res) => {
+    const b = parse(z.object({ note: z.string().trim().min(3).max(500) }), req.body);
+    res.json(await reviewAdjustment(db, uuidParam(req.params.id), b.note, req.user!));
+  });
+  // The final outcome of a chargeback, as shown in the Paystack dashboard. Creston does not infer it from Paystack's "resolution"
+  // field (the merchant's response, which the bank can still contest). "won" is only accepted while Paystack reports the payment
+  // as successful for the full amount.
+  r.post('/adjustments/:id/outcome', async (req, res) => {
+    const b = parse(z.object({ outcome: z.enum(['won', 'lost']), note: z.string().trim().min(3).max(500) }), req.body);
+    res.json(await recordDisputeOutcome(db, uuidParam(req.params.id), b.outcome, b.note, req.user!));
+  });
+  // Retry turning off renewals at Paystack now (also clears a block once the subscription has been checked by hand).
+  r.post('/subscriptions/:id/stop-renewals', async (req, res) => { res.json(await retryRenewalStop(db, uuidParam(req.params.id), req.user!)); });
+  // Run the scheduled membership job now.
+  r.post('/jobs/run', async (_req, res) => { res.json(await runMembershipJobs(db, 'admin')); });
+
   r.get('/waitlist', async (_req, res) => {
     res.json(await db.query('select id, tier, email, name, user_id, status, created_at from membership_waitlist order by created_at desc limit 500'));
   });
@@ -112,6 +134,40 @@ export function membershipAdminRoutes(db: Db) {
     const b = parse(z.object({ delta: z.number().int().min(-50).max(50).refine((n) => n !== 0, 'must not be zero'), note: z.string().trim().min(3).max(300) }), req.body);
     const balance = await db.tx((q) => adjustTokens(q, id, b.delta, b.note, req.user!));
     res.json({ token_balance: balance });
+  });
+  return r;
+}
+
+/**
+ * POST /api/ops/jobs/membership — for a hosting cron job. Authenticated by `Authorization: Bearer <CRON_SECRET>` (at least 32
+ * characters, set only in the server environment). Returns 404 when CRON_SECRET is not configured, 401 for a wrong secret
+ * (429 after 20 failures in 10 minutes from one address). Failed attempts are counted separately from authenticated calls.
+ * The job itself is idempotent and takes a lease, so an overlapping call returns {ran:false} and changes nothing.
+ */
+export function opsRoutes(db: Db) {
+  const r = Router();
+  const digest = (v: string) => createHash('sha256').update(v).digest();
+  // Two separate allowances, so failed attempts can never use up the real cron job's calls:
+  //  • authenticated calls: 30 an hour in total (the cron job runs hourly; the in-app timer does not use this endpoint);
+  //  • failed attempts (wrong or missing secret): 20 per 10 minutes per client address, then 429 — they never touch the first.
+  const okCalls: number[] = []; const bad = new Map<string, number[]>();
+  const within = (list: number[], windowMs: number) => { const now = Date.now(); while (list.length && list[0] <= now - windowMs) list.shift(); return list; };
+  r.post('/jobs/membership', async (req, res) => {
+    const secret = config.cronSecret;
+    if (!secret) throw new HttpError(404, 'Not found');
+    const m = /^Bearer\s+(.+)$/.exec(String(req.headers.authorization ?? ''));
+    const ok = !!m && timingSafeEqual(digest(m[1].trim()), digest(secret));
+    if (!ok) {
+      const key = req.ip ?? 'ip'; const list = within(bad.get(key) ?? [], 600_000); bad.set(key, list);
+      if (bad.size > 5000) bad.clear(); // bounded memory
+      if (list.length >= 20) { res.setHeader('Retry-After', '600'); throw new HttpError(429, 'Too many attempts'); }
+      list.push(Date.now());
+      throw new HttpError(401, 'Not authorised');
+    }
+    if (within(okCalls, 3_600_000).length >= 30) { res.setHeader('Retry-After', '600'); throw new HttpError(429, 'Too many requests'); }
+    okCalls.push(Date.now());
+    const out = await runMembershipJobs(db, 'cron');
+    res.json(out.ran ? { ran: true, reconciled: out.reconciled, renewal_stops: out.renewal_stops, errors: out.errors.length } : out);
   });
   return r;
 }

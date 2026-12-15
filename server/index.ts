@@ -4,6 +4,7 @@ import { seed } from './seed';
 import { createApp } from './app';
 import { startWebhookWorker } from './lib/webhooks';
 import { startMailWorker } from './lib/mail';
+import { startMembershipJobWorker } from './lib/membershipJobs';
 import { notifyAdmins } from './lib/audit';
 import { provisionAdmins } from './lib/admins';
 import { drainBackground, pendingBackground } from './lib/background';
@@ -29,7 +30,9 @@ const app = createApp(db);
 const stopWebhooks = startWebhookWorker(db);
 // A message that finally fails (bad key, unverified domain, invalid address) must not go unnoticed. In-app only: emailing about an email failure could loop.
 const stopMail = startMailWorker(db, 15_000, async (row) => { await notifyAdmins(db, 'system', 'An email could not be delivered', `"${row.subject}" to ${row.to_email} failed (${row.note}). Retry it from Admin → Outbox once the cause is fixed.`, '/admin/outbox'); });
-const stopWorker = () => { stopWebhooks(); stopMail(); };
+// Membership reconciliation (grace expiry, dispute suspension, renewal stops). Also callable from a cPanel cron: POST /api/ops/jobs/membership.
+const stopMembershipJobs = startMembershipJobWorker(db);
+const stopWorker = () => { stopWebhooks(); stopMail(); stopMembershipJobs(); };
 if (config.isProd) {
   // Only warn about local disk when local disk is actually in use (production normally refuses it: STORAGE_DRIVER must be r2).
   if (config.storageDriver !== 'r2') console.warn(`[startup] WARNING: client uploads are stored on this server's local disk (${config.uploadDir}). They are LOST on redeploy unless that path is a persistent volume.`);
